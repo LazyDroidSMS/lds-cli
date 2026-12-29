@@ -1,0 +1,457 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const statusJSON = `{"time":1,"version":"1.5.0","features":["settings","keys"],"server":{"state":"running","problem":null,"port":8080,"httpsPort":null,
+"addresses":[{"from":"local","url":"http://192.168.1.50:8080"}]},"phone":{"model":"Pixel","android":"16","batteryPercent":80,"charging":true,"batteryCelsius":30.5},
+"sims":[{"subscriptionId":1,"slot":0,"displayName":"Work","carrierName":"Carrier","number":null,"isDefaultSms":true}],
+"tunnel":{"state":"problem","problem":"Waiting for a network.","connections":0},"today":{"received":5,"sent":1200,"failed":1,"onTheWay":2,"bySim":[]},
+"usage":{"cpuPercent":null,"memoryBytes":95200000,"diskBytes":51700000},"apiKeys":1,"webhooks":2,"listeners":3,
+"backup":{"folder":true,"folderName":"Backups","running":false,"lastAt":null,"lastFile":null,"problem":null},
+"update":{"activity":"idle","percent":null,"available":"v1.6.0","alone":true,"checkedAt":1,"problem":null},
+"problems":[{"id":"battery","message":"Android may pause the app."}]}`
+
+const keyJSON = `{"id":"k1","name":"billing","prefix":"sgw_d904","scopes":["send","read"],"enabled":true,"needsReview":false,"createdAt":1,"lastUsedAt":null,"key":null}`
+
+const hookJSON = `{"id":"a1b2c3d4-e5","url":"https://example.com/sms","events":["sms:received","sms:failed"],"headers":[],"insecure":false,"enabled":true,
+"createdAt":1,"createdVia":"admin","createdBy":"laptop","secret":null}`
+
+const settingsJSON = `{"startOnBoot":true,"port":8080,"listenMode":"local","allowTailscale":false,"httpsEnabled":true,"httpsPort":8443,"httpOnLan":false,
+"eventStream":false,"webhooksPhoneOnly":false,"webhookRetrySeconds":60,"webhookRetryHours":72,"retentionDays":30,"tunnel":true,"hasTunnelToken":true,
+"tunnelHostname":"","autoUpdate":false,"updateFrequency":"weekly","updateWifiOnly":true,"backup":false,"backupFrequency":"daily","backupKeep":5}`
+
+// phone plays LazyDroidSMS. answers has the answers to each request in order; the last one stays.
+type phone struct {
+	*httptest.Server
+	t        *testing.T
+	answers  map[string][]string
+	requests []string
+	// How many requests came with a key, whatever they were for.
+	keys int
+}
+
+func newPhone(t *testing.T) *phone { return newPhoneWith(t, httptest.NewServer) }
+
+func newPhoneWith(t *testing.T, start func(http.Handler) *httptest.Server) *phone {
+	p := &phone{t: t, answers: map[string][]string{"GET status": {statusJSON}, "GET keys": {"[" + keyJSON + "]"},
+		"GET webhooks": {"[" + hookJSON + "]"}, "GET settings": {settingsJSON}}}
+	p.Server = start(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		what := r.Method + " " + strings.TrimPrefix(r.URL.RequestURI(), "/api/v1/")
+		if r.Method != "GET" {
+			p.requests = append(p.requests, strings.TrimSpace(what+" "+string(body)))
+		}
+		if r.Header.Get("Authorization") != "" {
+			p.keys++
+		}
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		if r.Header.Get("Authorization") != "Bearer good" {
+			w.WriteHeader(401)
+			io.WriteString(w, `{"error":"The key is missing or wrong."}`)
+			return
+		}
+		left := p.answers[what]
+		if len(left) == 0 {
+			w.WriteHeader(404)
+			io.WriteString(w, `{"error":"There is nothing at this address."}`)
+			return
+		}
+		if len(left) > 1 {
+			p.answers[what] = left[1:]
+		}
+		if left[0] == "" {
+			w.WriteHeader(204)
+			return
+		}
+		io.WriteString(w, left[0])
+	}))
+	t.Cleanup(p.Close)
+	return p
+}
+
+// lds runs the program against the phone, and returns what it printed.
+func (p *phone) lds(args ...string) (string, error) {
+	return run(p.t, "", map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good"}, args...)
+}
+
+func (p *phone) sent(want ...string) {
+	p.t.Helper()
+	if !slices.Equal(p.requests, want) {
+		p.t.Errorf("want %q, sent %q", want, p.requests)
+	}
+	p.requests = nil
+}
+
+func run(t *testing.T, input string, env map[string]string, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	a := &app{in: strings.NewReader(input), out: &out, err: io.Discard, config: filepath.Join(t.TempDir(), "x", "login.json"), env: func(name string) string { return env[name] }}
+	if file := env["config"]; file != "" {
+		a.config = file
+	}
+	a.secret = func(string) (string, error) { return env["secret"], nil }
+	err := a.run(args)
+	return out.String(), err
+}
+
+func wantError(t *testing.T, err error, text string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), text) {
+		t.Fatalf("want an error with %q, got %v", text, err)
+	}
+}
+
+func contains(t *testing.T, text string, parts ...string) {
+	t.Helper()
+	for _, part := range parts {
+		if !strings.Contains(text, part) {
+			t.Errorf("%q is missing in:\n%s", part, text)
+		}
+	}
+}
+
+func TestLogin(t *testing.T) {
+	p := newPhone(t)
+	file := filepath.Join(t.TempDir(), "lds", "login.json")
+	env := map[string]string{"config": file, "secret": "bad"}
+	_, err := run(t, "", env, "login", p.URL+"/some/page")
+	wantError(t, err, "The key is missing or wrong.")
+	env["secret"] = "sgw_1234"
+	_, err = run(t, "", env, "login", p.URL)
+	wantError(t, err, "this is an API key")
+	if _, err := os.Stat(file); err == nil {
+		t.Fatal("saved a wrong key")
+	}
+	_, err = run(t, "", env, "status")
+	wantError(t, err, "lds login <address>")
+
+	env["secret"] = "good"
+	out, err := run(t, "", env, "login", p.URL+"/some/page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "Connected to Pixel, with LazyDroidSMS 1.5.0")
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("others can read the key: %v", info.Mode())
+	}
+	if _, err := run(t, "", env, "logout"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = run(t, "", env, "status")
+	wantError(t, err, "lds login <address>")
+}
+
+func TestAddresses(t *testing.T) {
+	for address, want := range map[string]string{
+		"192.168.1.50:8088":       "http://192.168.1.50:8088",
+		"192.168.1.50:8444":       "https://192.168.1.50:8444",
+		"localhost:8088":          "http://localhost:8088",
+		"sms-admin.example.com":   "https://sms-admin.example.com",
+		"http://phone.lan:8088/x": "http://phone.lan:8088",
+	} {
+		c, err := newClient(login{Address: address})
+		if err != nil || c.address.String() != want {
+			t.Errorf("%s: want %s, got %v, %v", address, want, c, err)
+		}
+	}
+	if _, err := newClient(login{Address: "ftp://phone"}); err == nil {
+		t.Error("ftp is fine?")
+	}
+}
+
+func TestOwnCertificate(t *testing.T) {
+	p := newPhoneWith(t, httptest.NewTLSServer)
+	fingerprint := showFingerprint(sha256.Sum256(p.Certificate().Raw))
+	other := strings.Repeat("AB:", 31) + "AB"
+	env := map[string]string{"config": filepath.Join(t.TempDir(), "lds", "login.json"), "secret": "good"}
+
+	// Nobody has compared it, or says that it's another one. --yes isn't enough.
+	for _, input := range []string{"", "n\n"} {
+		_, err := run(t, input, env, "login", "attic", p.URL, "--yes")
+		wantError(t, err, "not connected, and nothing was sent")
+	}
+	_, err := run(t, "y\n", env, "login", "attic", p.URL, "--certificate", other)
+	wantError(t, err, "another certificate")
+	_, err = run(t, "", env, "login", "attic", p.URL, "--certificate", "AB:CD")
+	wantError(t, err, "isn't a SHA-256 fingerprint")
+	_, err = run(t, "", map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good"}, "status")
+	wantError(t, err, "that you haven't compared, so nothing was sent")
+	_, err = run(t, "", map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good", "LDS_CERTIFICATE": other}, "status")
+	wantError(t, err, "that you haven't compared, so nothing was sent")
+	if p.keys != 0 {
+		t.Fatalf("the key went out %d times", p.keys)
+	}
+
+	if _, err := run(t, "y\n", env, "login", "attic", p.URL); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(t, "", env, "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "attic: Pixel")
+	// It's known now, so there is no question.
+	if _, err := run(t, "", env, "login", "attic"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, "", env, "login", "cellar", p.URL, "--certificate", strings.ToLower(strings.ReplaceAll(fingerprint, ":", ""))); err != nil {
+		t.Fatal(err)
+	}
+	if out, err = run(t, "", map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good", "LDS_CERTIFICATE": fingerprint}, "status"); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "Pixel")
+}
+
+func TestNotThePhone(t *testing.T) {
+	answer := func(w http.ResponseWriter, r *http.Request) {}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { answer(w, r) }))
+	defer s.Close()
+	env := map[string]string{"LDS_URL": s.URL, "LDS_KEY": "good"}
+	for want, one := range map[string]http.HandlerFunc{
+		"usually 8088, or 8444": func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "<html>") },
+		"Connect > Admin page":  func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) },
+		"--access": func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/status" {
+				t.Error("followed a redirect")
+			}
+			http.Redirect(w, r, "https://team.cloudflareaccess.com/login", http.StatusFound)
+		},
+		"the port for messages": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(401)
+			io.WriteString(w, `{"error":"Missing, invalid or disabled API key"}`)
+		},
+	} {
+		answer = one
+		_, err := run(t, "", env, "status")
+		wantError(t, err, want)
+	}
+}
+
+func TestStatus(t *testing.T) {
+	p := newPhone(t)
+	out, err := p.lds("status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "Pixel, Android 16, battery 80% and charging, 30 °C\nLazyDroidSMS 1.5.0\n", "running", "http://192.168.1.50:8080", "problem: Waiting for a network.",
+		"Work, Carrier", "5 received, 1,200 sent, 1 failed, 2 on the way", "95.2 MB of memory", "none yet", "v1.6.0 of the app is ready", "- Android may pause the app.")
+	if out, _ = p.lds("status", "--json"); strings.TrimSpace(out) != statusJSON {
+		t.Errorf("changed the answer:\n%s", out)
+	}
+}
+
+func TestStartAndStop(t *testing.T) {
+	p := newPhone(t)
+	stopped := strings.Replace(statusJSON, `"running","problem":null`, `"stopped","problem":null`, 1)
+	failed := strings.Replace(statusJSON, `"running","problem":null`, `"failed","problem":"Port 8080 is taken."`, 1)
+	p.answers["POST start"], p.answers["POST stop"] = []string{statusJSON, failed}, []string{stopped}
+	out, err := p.lds("start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "is running", "http://192.168.1.50:8080")
+	if out, err = p.lds("stop"); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "is stopped")
+	_, err = p.lds("start")
+	wantError(t, err, "the server is failed: Port 8080 is taken.")
+}
+
+func TestKeys(t *testing.T) {
+	p := newPhone(t)
+	out, err := p.lds("keys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "billing  sgw_d904     send, read   never      on")
+
+	made := strings.Replace(keyJSON, `"key":null`, `"key":"sgw_new"`, 1)
+	p.answers["POST keys"], p.answers["POST keys/k1/regenerate"] = []string{made}, []string{made}
+	p.answers["PATCH keys/k1"], p.answers["DELETE keys/k1"] = []string{keyJSON}, []string{""}
+	// The new key stands alone, for scripts.
+	if out, err = p.lds("add-key", "billing"); err != nil || out != "sgw_new\n" {
+		t.Errorf("%v: %q", err, out)
+	}
+	p.lds("add-key", "billing", "send", "send:shortcode")
+	p.sent(`POST keys {"name":"billing"}`, `POST keys {"name":"billing","scopes":["send","send:shortcode"]}`)
+	if out, err = p.lds("renew-key", "BILLING", "--yes"); err != nil || out != "sgw_new\n" {
+		t.Errorf("%v: %q", err, out)
+	}
+	p.lds("set-key", "sgw_d904", "enabled=off", "permissions=send,read")
+	p.lds("remove-key", "k1", "--yes")
+	p.sent("POST keys/k1/regenerate", `PATCH keys/k1 {"enabled":false,"scopes":["send","read"]}`, "DELETE keys/k1")
+
+	_, err = p.lds("remove-key", "shop", "--yes")
+	wantError(t, err, `no API key "shop"`)
+	_, err = p.lds("set-key", "billing", "name=shop")
+	wantError(t, err, "enabled, permissions")
+	p.answers["GET keys"] = []string{"[" + keyJSON + "," + strings.ReplaceAll(strings.Replace(keyJSON, "k1", "k2", 1), "d904", "ffff") + "]"}
+	_, err = p.lds("remove-key", "billing", "--yes")
+	wantError(t, err, "2 API keys called")
+	p.sent()
+}
+
+func TestWebhooks(t *testing.T) {
+	p := newPhone(t)
+	out, err := p.lds("webhooks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "a1b2c3d4  https://example.com/sms  received, failed  laptop    on")
+
+	p.answers["POST webhooks"] = []string{strings.Replace(hookJSON, `"secret":null`, `"secret":"signs"`, 1)}
+	p.answers["PATCH webhooks/a1b2c3d4-e5"], p.answers["DELETE webhooks/a1b2c3d4-e5"] = []string{hookJSON}, []string{""}
+	if out, err = p.lds("add-webhook", "https://example.com/sms", "received", "sms:failed", "--insecure"); err != nil || out != "signs\n" {
+		t.Errorf("%v: %q", err, out)
+	}
+	env := map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good", "secret": "hush"}
+	if out, err = run(t, "", env, "add-webhook", "https://example.com/sms", "--secret", "--header", "Authorization"); err != nil || strings.Contains(out, "hush") {
+		t.Errorf("%v: %q", err, out)
+	}
+	p.sent(`POST webhooks {"events":["sms:received","sms:failed"],"insecure":true,"url":"https://example.com/sms"}`,
+		`POST webhooks {"headers":[{"isSecret":true,"key":"Authorization","value":"hush"}],"secret":"hush","url":"https://example.com/sms"}`)
+	_, err = p.lds("add-webhook", "https://example.com/sms", "--header", "Authorization: Bearer hush")
+	wantError(t, err, "only the name of the header")
+	_, err = p.lds("status", "--insecure")
+	wantError(t, err, "don't go with")
+
+	p.lds("set-webhook", "a1b2", "enabled=off")
+	p.lds("remove-webhook", "https://example.com/sms", "--yes")
+	p.sent(`PATCH webhooks/a1b2c3d4-e5 {"enabled":false}`, "DELETE webhooks/a1b2c3d4-e5")
+	_, err = p.lds("remove-webhook", "a1b", "--yes")
+	wantError(t, err, "no webhook")
+}
+
+func TestSettings(t *testing.T) {
+	p := newPhone(t)
+	p.answers["PATCH settings"] = []string{settingsJSON}
+	out, err := p.lds("settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "start-on-boot          on\n", "port                   8080\n", "who-can-connect        local\n", "tunnel token           saved\n", "on, port 8443")
+	if _, err := p.lds("settings", "port=8095", "tunnel=off", "who-can-connect=anywhere", "tunnel-hostname=sms.example.com", "keep-messages-days=0"); err != nil {
+		t.Fatal(err)
+	}
+	// More days delete nothing, and fewer only after a question.
+	p.lds("settings", "keep-messages-days=60")
+	p.lds("settings", "keep-messages-days=7", "--yes")
+	_, err = p.lds("settings", "keep-messages-days=7")
+	wantError(t, err, "nothing changed")
+	p.sent(`PATCH settings {"listenMode":"anywhere","port":8095,"retentionDays":0,"tunnel":false,"tunnelHostname":"sms.example.com"}`,
+		`PATCH settings {"retentionDays":60}`, `PATCH settings {"retentionDays":7}`)
+	_, err = p.lds("settings", "ports=1")
+	wantError(t, err, "start-on-boot, port,")
+
+	env := map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good", "secret": "eyJ"}
+	if out, err = run(t, "", env, "token"); err != nil || strings.Contains(out, "eyJ") {
+		t.Errorf("%v: %q", err, out)
+	}
+	p.sent(`PATCH settings {"tunnelToken":"eyJ"}`)
+}
+
+func TestBackup(t *testing.T) {
+	p := newPhone(t)
+	running := strings.Replace(statusJSON, `"running":false`, `"running":true`, 1)
+	done := strings.Replace(statusJSON, `"lastAt":null,"lastFile":null`, `"lastAt":5,"lastFile":"a.zip"`, 1)
+	p.answers["GET status"], p.answers["POST backup"] = []string{statusJSON, running, done}, []string{running}
+	out, err := p.lds("backup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "has saved a.zip in its folder Backups")
+	p.answers["GET status"] = []string{done, running, strings.Replace(done, `"a.zip","problem":null`, `"a.zip","problem":"The folder is gone."`, 1)}
+	_, err = p.lds("backup")
+	wantError(t, err, "The folder is gone.")
+}
+
+func TestUpdate(t *testing.T) {
+	p := newPhone(t)
+	p.answers["POST update/check"], p.answers["POST update/install"] = []string{statusJSON}, []string{statusJSON}
+	checking := strings.Replace(statusJSON, `"activity":"idle"`, `"activity":"checking"`, 1)
+	found := strings.Replace(statusJSON, `"checkedAt":1`, `"checkedAt":2`, 1)
+	p.answers["GET status"] = []string{statusJSON, checking, found, found, strings.Replace(found, "1.5.0", "1.6.0", 1)}
+	out, err := p.lds("update")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "LazyDroidSMS 1.6.0 is running.")
+	p.sent("POST update/check", "POST update/install")
+
+	p.answers["GET status"] = []string{statusJSON, strings.Replace(found, `"v1.6.0"`, "null", 1)}
+	if out, err = p.lds("update"); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "1.5.0 is the newest version")
+	p.sent("POST update/check")
+}
+
+func TestStats(t *testing.T) {
+	p := newPhone(t)
+	p.answers["GET stats?range=week"] = []string{`{"range":"week","columns":[{"name":"Mon","received":1,"sent":3,"failed":0},{"name":"Tue","received":0,"sent":0,"failed":0}],
+"received":1,"sent":3,"delivered":2,"failed":0,"onTheWay":1,"parts":5,"byKey":[{"name":"billing","count":2},{"name":null,"count":1}],
+"bySim":[{"slot":0,"received":1,"sent":2},{"slot":null,"received":0,"sent":1}],"failures":[],"retentionDays":3}`}
+	out, err := p.lds("stats", "--range", "week")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "The last 7 days", "carriers count  5", "Mon   1         3     0", "billing  2", "unknown  0         1", "kept for 3 days")
+	if strings.Contains(out, "Tue") || strings.Contains(out, "WHY") {
+		t.Errorf("shows what didn't happen:\n%s", out)
+	}
+	_, err = p.lds("stats", "--range", "24h")
+	wantError(t, err, "day, week or month")
+}
+
+func TestMistakes(t *testing.T) {
+	p := newPhone(t)
+	for want, args := range map[string][]string{
+		`no command "sites"`: {"sites"},
+		"needs other words":  {"add-key"},
+		"See lds help":       {"status", "--nonsense"},
+	} {
+		_, err := p.lds(args...)
+		wantError(t, err, want)
+	}
+	for _, args := range [][]string{{}, {"help"}, {"--help"}, {"help", "status"}} {
+		if out, err := p.lds(args...); err != nil || !strings.HasPrefix(out, "lds manages") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	p.sent()
+}
+
+func TestLines(t *testing.T) {
+	// One answer must not swallow the next.
+	a := &app{in: strings.NewReader("y\r\nsecret\nlast"), err: io.Discard}
+	if !a.agree("?") || a.line() != "secret" || a.line() != "last" || a.line() != "" {
+		t.Error("lost a line")
+	}
+}
+
+func TestPlain(t *testing.T) {
+	var out bytes.Buffer
+	n, err := plain{&out}.Write([]byte("a\x1b[2Jü\n\tb\u009b\x7f"))
+	if err != nil || n != 13 || out.String() != "a[2Jü\n\tb" {
+		t.Errorf("%d, %v: %q", n, err, out.String())
+	}
+}
