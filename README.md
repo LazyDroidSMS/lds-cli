@@ -49,10 +49,13 @@ lds status
 > text.
 
 - **If the phone uses HTTPS with a certificate of its own**, the address is `https://192.168.1.50:8444`. `lds` then shows the
-  certificate's fingerprint. Compare it with the one in the app, under **Connect → Server → Certificate**. After that, `lds`
-  sends the key only to a phone with this certificate.
-- **If Cloudflare Access is in front of the phone**, use `lds login --access`, with a
-  [service token](https://github.com/LazyDroidSMS/lazy-droid-sms/blob/main/docs/tunnel.md#protect-with-cloudflare-access).
+  certificate's fingerprint. Compare it with the one in the app, under **Connect → Admin page → Certificate**, or up to
+  version 1.5.0 under **Connect → Server → Certificate**. After that, `lds` sends the key only to a phone with this certificate.
+- **If Cloudflare Access is in front of the phone**, `lds` notices it and asks for a service token too. The app's guide says
+  [how to make one](https://github.com/LazyDroidSMS/lazy-droid-sms/blob/main/docs/admin.md#protect-it-with-cloudflare-access).
+  Each phone can have its own. To enter another one later, for example because it has expired: `lds login --access attic`.
+- **If macOS says "no route to host"** although the phone is there, it keeps `lds` out of the local network. Allow the program
+  that you use `lds` in, under **System Settings → Privacy & Security → Local Network**. Apple's own Terminal doesn't need that.
 
 ## Several phones
 

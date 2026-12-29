@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -242,6 +244,99 @@ func TestNotThePhone(t *testing.T) {
 		answer = one
 		_, err := run(t, "", env, "status")
 		wantError(t, err, want)
+	}
+}
+
+// guard plays Cloudflare Access: it lets only the right service token through to the phone.
+func guard(t *testing.T, p *phone, refuse http.HandlerFunc) *httptest.Server {
+	inside := p.Config.Handler
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("CF-Access-Client-Id") == "id.access" && r.Header.Get("CF-Access-Client-Secret") == "hush" {
+			inside.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "" && r.Header.Get("CF-Access-Client-Id") == "" {
+			t.Error("showed Cloudflare the key without a service token")
+		}
+		w.Header().Set("Cf-Ray", "1234-MNL")
+		refuse(w, r)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestCloudflareAccess(t *testing.T) {
+	for name, refuse := range map[string]http.HandlerFunc{
+		"people can log in": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://team.cloudflareaccess.com/cdn-cgi/access/login", http.StatusFound)
+		},
+		"only service tokens": func(w http.ResponseWriter, r *http.Request) { http.Error(w, "Forbidden", http.StatusForbidden) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPhone(t)
+			s := guard(t, p, refuse)
+			sum := sha256.Sum256(s.Certificate().Raw)
+			file := filepath.Join(t.TempDir(), "login.json")
+			var asked []string
+			answers := map[string]string{"Client ID": "id.access", "Client secret": "hush", "Admin key": "good"}
+			lds := func(args ...string) (string, error) {
+				var out bytes.Buffer
+				asked = nil
+				a := &app{in: strings.NewReader(""), out: &out, err: io.Discard, config: file, env: func(string) string { return "" }}
+				a.secret = func(question string) (string, error) {
+					for start, answer := range answers {
+						if strings.HasPrefix(question, start) {
+							asked = append(asked, start)
+							return answer, nil
+						}
+					}
+					t.Errorf("asked %q", question)
+					return "", nil
+				}
+				err := a.run(args)
+				return out.String(), err
+			}
+			if _, err := lds("login", "--certificate", showFingerprint(sum), "attic", s.URL); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"Client ID", "Client secret", "Admin key"}; !slices.Equal(asked, want) {
+				t.Errorf("asked for %q, not %q", asked, want)
+			}
+			if out, err := lds("status"); err != nil || !strings.Contains(out, "Pixel") {
+				t.Fatal(out, err)
+			}
+			// After a new key, the service token is still good.
+			if _, err := lds("login", "attic"); err != nil || !slices.Equal(asked, []string{"Admin key"}) {
+				t.Errorf("asked for %q: %v", asked, err)
+			}
+			answers["Client secret"] = "expired"
+			_, err := lds("login", "--access", "attic")
+			wantError(t, err, "doesn't accept the service token")
+		})
+	}
+}
+
+func TestCloudflareWithoutPhone(t *testing.T) {
+	code := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cf-Ray", "1234-MNL")
+		w.WriteHeader(code)
+	}))
+	defer s.Close()
+	for status, want := range map[int]string{530: "is the tunnel connected", 404: "doesn't lead to the admin page"} {
+		code = status
+		_, err := run(t, "", map[string]string{"LDS_URL": s.URL, "LDS_KEY": "good"}, "status")
+		wantError(t, err, want)
+	}
+}
+
+func TestLocalNetworkHint(t *testing.T) {
+	err := noAnswer(&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.EHOSTUNREACH)})
+	if got := strings.Contains(err.Error(), "Privacy & Security > Local Network"); got != (runtime.GOOS == "darwin") {
+		t.Error(err)
+	}
+	if err := noAnswer(io.EOF); strings.Contains(err.Error(), "macOS") {
+		t.Error(err)
 	}
 }
 
