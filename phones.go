@@ -64,7 +64,8 @@ func (a *app) login(words []string) error {
 		}
 	} else if known, err := saved.pick(l.Address); err == nil {
 		// Only the name of a saved phone, for example after its key has changed.
-		l.Name, l.Address, l.Certificate = known.Name, known.Address, known.Certificate
+		l = known
+		l.Key = ""
 	}
 	c, err := newClient(l)
 	if err != nil {
@@ -75,6 +76,8 @@ func (a *app) login(words []string) error {
 		for _, known := range saved.all() {
 			if known.Address == l.Address {
 				l.Name = known.Name
+				// Unless there is a new one.
+				l.AccessID, l.AccessSecret = known.AccessID, known.AccessSecret
 				break
 			}
 		}
@@ -89,6 +92,18 @@ func (a *app) login(words []string) error {
 	}
 	if c.address.Scheme == "http" && !isLoopback(c.address.Hostname()) {
 		fmt.Fprintln(a.err, "This connection isn't encrypted. Use it only on a network you trust.")
+	}
+	if !a.access && l.AccessID == "" {
+		// Asked for only now, because the certificate has to be right first.
+		if c, err = newClient(l); err != nil {
+			return err
+		}
+		if a.access, err = c.needsAccess(); err != nil {
+			return err
+		}
+		if a.access {
+			fmt.Fprintln(a.err, "Cloudflare Access is in front of this phone, so lds needs a service token to get through. How to make one:\nhttps://github.com/LazyDroidSMS/lazy-droid-sms/blob/main/docs/admin.md#protect-it-with-cloudflare-access")
+		}
 	}
 	if a.access {
 		if l.AccessID, err = a.secret("Client ID of the service token: "); err != nil {

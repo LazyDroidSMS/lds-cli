@@ -15,8 +15,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -244,9 +246,53 @@ func (c *client) strange() (string, error) {
 		response.Body.Close()
 	}
 	if !seen {
-		return "", fmt.Errorf("the phone doesn't answer: %w", err)
+		return "", noAnswer(err)
 	}
 	return found, nil
+}
+
+// noAnswer says more than Go does where the reason is known.
+func noAnswer(err error) error {
+	hint := ""
+	// macOS keeps programs out of the local network until the user allows it. It doesn't say so, and lets its own curl through.
+	if runtime.GOOS == "darwin" && errors.Is(err, syscall.EHOSTUNREACH) {
+		hint = localNetworkHint
+	}
+	return fmt.Errorf("the phone doesn't answer: %w%s", err, hint)
+}
+
+const localNetworkHint = `
+
+If the phone is on and in the same network, macOS may be keeping lds out of it:
+- Look under System Settings > Privacy & Security > Local Network, and allow the program that you use lds in.
+- Or use lds in Apple's own Terminal, which doesn't need that.`
+
+// behindAccess is whether Cloudflare Access has answered instead of the phone.
+func behindAccess(response *http.Response) bool {
+	if strings.Contains(response.Header.Get("Location"), "cloudflareaccess.com") {
+		return true
+	}
+	// Without a page to log in on, for example if only service tokens are allowed.
+	return response.Header.Get("Cf-Ray") != "" && !fromPhone(response) &&
+		(response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden)
+}
+
+// fromPhone is whether this is an answer of the API, and not a web page of something in between.
+func fromPhone(response *http.Response) bool {
+	return strings.HasPrefix(response.Header.Get("Content-Type"), "application/json")
+}
+
+// needsAccess asks for the status without any key, to see whether Cloudflare Access lets that through.
+func (c *client) needsAccess() (bool, error) {
+	if c.address.Scheme != "https" {
+		return false, nil
+	}
+	response, err := c.http.Get(c.address.String() + "/api/v1/status")
+	if err != nil {
+		return false, noAnswer(err)
+	}
+	response.Body.Close()
+	return behindAccess(response), nil
 }
 
 // trust returns the fingerprint to save with a login, or nothing if the certificate is one that everybody trusts.
@@ -277,7 +323,7 @@ func (a *app) trust(l login) (string, error) {
 	if l.Certificate != "" {
 		fmt.Fprintln(a.err, "This isn't the certificate from last time. That's fine if somebody made a new one on the phone.")
 	}
-	fmt.Fprintf(a.err, "The phone has a certificate of its own. Compare its fingerprint with the one in the app, under\nConnect > Server > Certificate:\n\n%s\n\n", found)
+	fmt.Fprintf(a.err, "The phone has a certificate of its own. Compare its fingerprint with the one in the app, under\nConnect > Admin page > Certificate (up to version 1.5.0: Connect > Server > Certificate):\n\n%s\n\n", found)
 	// Even --yes isn't an answer to this: somebody has to look.
 	if !a.agree("Are they the same?") {
 		return "", errors.New("not connected, and nothing was sent. In a script, give the fingerprint with --certificate")
@@ -296,7 +342,7 @@ func showFingerprint(sum [sha256.Size]byte) string {
 func readFingerprint(text string) (sum [sha256.Size]byte, err error) {
 	raw, err := hex.DecodeString(strings.NewReplacer(":", "", " ", "").Replace(text))
 	if err != nil || len(raw) != len(sum) {
-		return sum, fmt.Errorf("%q isn't a SHA-256 fingerprint, like the one in the app under Connect > Server > Certificate", text)
+		return sum, fmt.Errorf("%q isn't a SHA-256 fingerprint, like the one in the app under Connect > Admin page > Certificate", text)
 	}
 	return [sha256.Size]byte(raw), nil
 }
@@ -340,15 +386,14 @@ func (c *client) call(method, path string, body, result any) ([]byte, error) {
 	case errors.Is(err, errOtherCertificate), errors.As(err, &strange):
 		return nil, &apiError{fmt.Sprintf("%s has a certificate that you haven't compared, so nothing was sent to it. If the phone has a new one, log in again: lds login %s", c.name(), c.login.name())}
 	case err != nil:
-		return nil, fmt.Errorf("the phone doesn't answer: %w", err)
+		return nil, noAnswer(err)
 	}
 	defer response.Body.Close()
 	answer, err := io.ReadAll(io.LimitReader(response.Body, 16<<20))
 	if err != nil {
 		return nil, fmt.Errorf("the phone stopped answering: %w", err)
 	}
-	fromPhone := strings.HasPrefix(response.Header.Get("Content-Type"), "application/json")
-	behindAccess := strings.Contains(response.Header.Get("Location"), "cloudflareaccess.com") || response.Header.Get("Cf-Ray") != ""
+	fromPhone := fromPhone(response)
 	switch {
 	case response.StatusCode == http.StatusNoContent:
 		return nil, nil
@@ -366,8 +411,14 @@ func (c *client) call(method, path string, body, result any) ([]byte, error) {
 			}
 			return nil, &apiError{said.Error}
 		}
-	case behindAccess && response.StatusCode < 500:
-		return nil, &apiError{"Cloudflare Access is in front of the phone. Log in with a service token: lds login --access " + c.address.String()}
+	case behindAccess(response) && c.login.AccessID != "":
+		return nil, &apiError{"Cloudflare Access doesn't accept the service token. It may have expired, or the application has no policy with the action Service Auth that includes it. For a new one: lds login --access " + c.login.name()}
+	case behindAccess(response):
+		return nil, &apiError{"Cloudflare Access is in front of the phone. Log in with a service token: lds login --access " + c.login.name()}
+	case response.Header.Get("Cf-Ray") != "" && response.StatusCode >= 500:
+		return nil, fmt.Errorf("Cloudflare answers, but doesn't reach the phone (HTTP %d). Is it on, and is the tunnel connected?", response.StatusCode)
+	case response.Header.Get("Cf-Ray") != "":
+		return nil, fmt.Errorf("Cloudflare answers, but this address doesn't lead to the admin page (HTTP %d). In the tunnel, its service has to be http://localhost:8088", response.StatusCode)
 	case response.StatusCode == http.StatusForbidden:
 		return nil, &apiError{"the phone doesn't let you in from here. In the app, look at Connect > Admin page > Local network"}
 	}
