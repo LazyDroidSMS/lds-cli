@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -376,8 +377,11 @@ func (a *app) settings(words []string) error {
 		}
 		fmt.Fprintf(table, "%s\t%v\n", name, value)
 	}
+	old := a.withoutSetting()
 	for _, name := range settingNames {
-		show(name[0], s[name[1]])
+		if !old[name[1]] {
+			show(name[0], s[name[1]])
+		}
 	}
 	if s["hasTunnelToken"] == true {
 		show("tunnel token", "saved")
@@ -390,6 +394,16 @@ func (a *app) settings(words []string) error {
 		show("HTTPS", "off. Only the phone can change it")
 	}
 	return table.Flush()
+}
+
+// withoutSetting has the settings that the phone only still sends for older programs: since LazyDroidSMS 1.8 it
+// lets Tailscale in by itself, and learns its hostnames from the tunnel.
+func (a *app) withoutSetting() map[string]bool {
+	var status struct{ Features []string }
+	if _, err := a.client.call("GET", "status", nil, &status); err != nil || !slices.Contains(status.Features, "tunnel-routes") {
+		return nil
+	}
+	return map[string]bool{"allowTailscale": true, "tunnelHostname": true}
 }
 
 // mayDelete asks before messages are kept for a shorter time, because the phone then deletes older ones.
