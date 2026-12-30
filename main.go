@@ -20,7 +20,7 @@ var version = "dev"
 
 const usage = `lds manages a phone that runs LazyDroidSMS.
 
-  lds login [name] <address>       Connect to a phone, for example http://192.168.1.50:8088
+  lds login [name] <address>       Connect to a phone, for example http://192.168.1.50:9001
   lds phones                       The phones you are connected to
   lds use <phone>                  Which one the commands are for, from now on
   lds rename <phone> <name>        Give a phone another name

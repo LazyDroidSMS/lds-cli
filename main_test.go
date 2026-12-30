@@ -163,6 +163,9 @@ func TestAddresses(t *testing.T) {
 	for address, want := range map[string]string{
 		"192.168.1.50:8088":       "http://192.168.1.50:8088",
 		"192.168.1.50:8444":       "https://192.168.1.50:8444",
+		"192.168.1.50:9001":       "http://192.168.1.50:9001",
+		"192.168.1.50:9443":       "https://192.168.1.50:9443",
+		"192.168.1.50:9444":       "https://192.168.1.50:9444",
 		"localhost:8088":          "http://localhost:8088",
 		"sms-admin.example.com":   "https://sms-admin.example.com",
 		"http://phone.lan:8088/x": "http://phone.lan:8088",
@@ -227,7 +230,7 @@ func TestNotThePhone(t *testing.T) {
 	defer s.Close()
 	env := map[string]string{"LDS_URL": s.URL, "LDS_KEY": "good"}
 	for want, one := range map[string]http.HandlerFunc{
-		"usually 8088, or 8444": func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "<html>") },
+		"usually 9001, or 9444": func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "<html>") },
 		"Connect > Admin page":  func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) },
 		"--access": func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/api/v1/status" {

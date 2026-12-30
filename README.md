@@ -39,16 +39,18 @@ First, turn on **Connect → Admin page** in the app, and create an admin key th
 you want to reach from anywhere.
 
 ```sh
-lds login http://192.168.1.50:8088
+lds login http://192.168.1.50:9001
 lds status
 ```
+
+If LazyDroidSMS was installed before version 1.8.0, the port is usually 8088. The app shows the address.
 
 `lds login` asks for the key, and saves it in a file that only your user can read.
 
 > **An admin key is worth as much as the whole inbox of the phone.** Whoever has it can create an API key that reads every
 > text.
 
-- **If the phone uses HTTPS with a certificate of its own**, the address is `https://192.168.1.50:8444`. `lds` then shows the
+- **If the phone uses HTTPS with a certificate of its own**, the address is `https://192.168.1.50:9444`. `lds` then shows the
   certificate's fingerprint. Compare it with the one in the app, under **Connect → Admin page → Certificate**, or up to
   version 1.5.0 under **Connect → Server → Certificate**. After that, `lds` sends the key only to a phone with this certificate.
 - **If Cloudflare Access is in front of the phone**, `lds` notices it and asks for a service token too. The app's guide says
@@ -63,7 +65,7 @@ Give each phone a name when you connect to it. The newest one is in use: all com
 choose another one.
 
 ```sh
-lds login attic http://192.168.1.50:8088
+lds login attic http://192.168.1.50:9001
 lds login office https://sms-admin.example.com
 lds phones
 lds use attic
@@ -71,8 +73,8 @@ lds --phone office status
 ```
 
 - `--phone` is only for this one command. The phone in use stays the same.
-- A phone without a name goes by its address, such as `192.168.1.50:8088`. To give it a name:
-  `lds rename 192.168.1.50:8088 attic`.
+- A phone without a name goes by its address, such as `192.168.1.50:9001`. To give it a name:
+  `lds rename 192.168.1.50:9001 attic`.
 - If the key or the certificate of a phone has changed, run `lds login attic`. `lds login attic <address>` is for a new address.
 - `lds logout` forgets the phone in use, and `lds logout attic` that one.
 - Before `lds` removes or replaces something, it asks, and says on which phone.

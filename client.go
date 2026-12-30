@@ -166,7 +166,7 @@ func newClient(l login) (*client, error) {
 	if !strings.Contains(text, "://") {
 		host, port, err := net.SplitHostPort(text)
 		// The tunnel always comes with a name and HTTPS. An address in numbers has HTTPS only at these ports.
-		if err == nil && (net.ParseIP(host) != nil || host == "localhost") && !strings.HasSuffix(port, "443") && port != "8444" {
+		if err == nil && (net.ParseIP(host) != nil || host == "localhost") && !strings.HasSuffix(port, "443") && !strings.HasSuffix(port, "444") {
 			text = "http://" + text
 		} else {
 			text = "https://" + text
@@ -174,7 +174,7 @@ func newClient(l login) (*client, error) {
 	}
 	address, err := url.Parse(text)
 	if err != nil || address.Host == "" || (address.Scheme != "http" && address.Scheme != "https") {
-		return nil, fmt.Errorf("%q isn't an address like http://192.168.1.50:8088", l.Address)
+		return nil, fmt.Errorf("%q isn't an address like http://192.168.1.50:9001", l.Address)
 	}
 	address = &url.URL{Scheme: address.Scheme, Host: address.Host}
 	c := &client{login: l, address: address}
@@ -407,7 +407,7 @@ func (c *client) call(method, path string, body, result any) ([]byte, error) {
 		if json.Unmarshal(answer, &said) == nil && said.Error != "" {
 			// The other port of the app, with its own words for a wrong key.
 			if strings.Contains(said.Error, "disabled API key") {
-				return nil, &apiError{"this is the port for messages. The admin page has another one, usually 8088"}
+				return nil, &apiError{"this is the port for messages. The admin page has another one, usually 9001, or 8088 if the app is from before version 1.8.0"}
 			}
 			return nil, &apiError{said.Error}
 		}
@@ -418,11 +418,11 @@ func (c *client) call(method, path string, body, result any) ([]byte, error) {
 	case response.Header.Get("Cf-Ray") != "" && response.StatusCode >= 500:
 		return nil, fmt.Errorf("Cloudflare answers, but doesn't reach the phone (HTTP %d). Is it on, and is the tunnel connected?", response.StatusCode)
 	case response.Header.Get("Cf-Ray") != "":
-		return nil, fmt.Errorf("Cloudflare answers, but this address doesn't lead to the admin page (HTTP %d). In the tunnel, its service has to be http://localhost:8088", response.StatusCode)
+		return nil, fmt.Errorf("Cloudflare answers, but this address doesn't lead to the admin page (HTTP %d). In the tunnel, its service has to be http://localhost with the port of the admin page, usually 9001 or 8088", response.StatusCode)
 	case response.StatusCode == http.StatusForbidden:
 		return nil, &apiError{"the phone doesn't let you in from here. In the app, look at Connect > Admin page > Local network"}
 	}
-	return nil, fmt.Errorf("the admin page of LazyDroidSMS isn't at %s (HTTP %d). Its port is usually 8088, or 8444 with HTTPS", c.address, response.StatusCode)
+	return nil, fmt.Errorf("the admin page of LazyDroidSMS isn't at %s (HTTP %d). Its port is usually 9001, or 9444 with HTTPS. In an app from before version 1.8.0, it's 8088 or 8444", c.address, response.StatusCode)
 }
 
 func isLoopback(host string) bool {
