@@ -9,6 +9,9 @@ on:
 
 permissions:
   contents: write
+  # For the proof of where the programs were built.
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -22,6 +25,11 @@ jobs:
       - run: go vet ./... && go test ./...
       - run: scripts/build.sh "$GITHUB_REF_NAME"
       - run: test "$(dist/lds-linux-amd64 version)" = "$GITHUB_REF_NAME"
+      # Says which commit and which run built the files. "gh attestation verify" checks it.
+      - name: Attest where the programs were built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/lds-*
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
