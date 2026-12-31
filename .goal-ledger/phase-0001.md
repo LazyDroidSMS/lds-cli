@@ -1,62 +1,46 @@
-# phase-0001 — Fail closed on --certificate and LDS_CERTIFICATE in client and login (L-03)
+# phase-0001 — Config fallback, terminal BiDi/table sanitizer, Access & URL parsing hardening (L-01, L-04)
 
 - Status: done
 - Owner: executor
 - Depends on: none
-- Goal: Ensure `--certificate` / `LDS_CERTIFICATE` never silently allows cleartext HTTP or skips pin verification against system-CA-trusted certificates.
-- Done when: `newClient` rejects `http://` when a certificate pin is set and infers `https://` when scheme is omitted with a pin (and handles IP:port/path cleanly), `app.trust` always validates an explicit `--certificate` against the actual peer leaf certificate even when system-trusted, and unit tests verify zero cleartext leakage and strict pin matching.
-- Pattern to follow: `client.go:165-248`, `client.go:297-327`, `phones.go:55-96`, `phones_test.go:1-120`
+- Goal: Eliminate the silent `.` config-dir fallback (L-01) and close terminal sanitizer, Access detection, and URL userinfo hardening gaps (L-04).
+- Done when: `configFile()` returns an error instead of falling back to `.` when `os.UserConfigDir()` fails, `newClient()` rejects URLs with `address.User != nil`, `behindAccess()` checks 3xx status and parses the `Location` host (`cloudflareaccess.com` or `*.cloudflareaccess.com`), `plain` strips Unicode BiDi override/isolate runes while leaving `--json` raw output untouched, untrusted fields in table/prompt output sanitize `\r`/`\n`/`\t`, and unit tests cover every fix.
+- Pattern to follow: `client.go:57-70`, `client.go:164-195`, `client.go:265-285`, `main.go:105-125`, `main_test.go`
 
 ## Context
-- L-03 has two bypasses in `client.go` / `phones.go`:
-  1. *HTTP downgrade bypass:* In `newClient(l login)` (`client.go:165-190`), when `l.Address` has no scheme, `net.SplitHostPort(text)` fails if a path is attached (e.g. `192.168.1.50:9444/admin`), and an IP on a non-`443`/`444` port infers `http://`. Worse, even when `l.Certificate != ""` (from `--certificate` or `LDS_CERTIFICATE`), `newClient` allows `http://` and attaches `VerifyConnection` to `tls.Config` which `net/http` never calls on `http://` — sending the admin key in cleartext! Also `strange()` returns `"", nil` on `http://` before `trust()` checks `a.certificate`.
-     - Fix in `newClient(l login)`:
-       - When `l.Address` has no `"://"`: if `l.Certificate != ""`, infer `"https://" + text` (never downgrade a pinned address to `http://`). Otherwise, split host:port on the portion before any `'/'` so `192.168.1.50:9444/admin` sees port `9444` and infers `https://` properly.
-       - After parsing `address`: if `l.Certificate != ""` and `address.Scheme != "https"`, return a clear error (e.g. `errors.New("a certificate fingerprint needs https://, not http://")`) before building any HTTP client.
-       - In `app.login` (`phones.go`): when `a.certificate != ""`, set `l.Certificate = a.certificate` (or validate `a.certificate` with `readFingerprint` and pass it into `newClient(l)` / check scheme) BEFORE calling `a.trust(l)` so `lds login --certificate <fp> http://...` fails immediately without sending any request, and `lds login --certificate <fp> 192.168.1.50:9001` infers `https://` rather than `http://`.
-  2. *System-CA bypass at login:* In `client.go:231-248` (`strange()`) and `client.go:297-327` (`trust()`), `strange()` only records `found` when `verify(state, host) != nil`. So if a server (or MITM proxy) presents a system-trusted certificate, `strange()` returns `"", nil` and `trust()` returns `"", nil` without checking or saving `a.certificate`!
-     - Fix: probe the peer leaf fingerprint unconditionally (e.g., `c.probe()` returning `(leafFingerprint string, systemTrusted bool, err error)` or keeping `strange()` for untrusted while `trust()` always checks the actual peer leaf when `a.certificate != ""`). When `a.certificate != ""`:
-       - Reject non-HTTPS with the same clear error.
-       - Validate `a.certificate` with `readFingerprint(a.certificate)` first.
-       - Always compare `showFingerprint(wanted)` against the server's presented leaf fingerprint (even when `systemTrusted == true`). If they differ, return the mismatch error (`"the phone shows another certificate, with the fingerprint\n" + leaf`); if they match, return `leaf` so the pin is actually saved!
-       - When `a.certificate == ""`, preserve existing behavior: if `systemTrusted`, return `"", nil`; otherwise compare with `l.Certificate` or prompt via `a.agree(...)`.
-- Follow `CONTRIBUTING.md`: Go stdlib + `golang.org/x/term` only; keep error messages in the repo's plain-English style; run `gofmt`.
-- Planner answer (escalation 1): Approved — drop `|| verify(state, host) == nil` from `trusted()` in `client.go` so whenever a certificate pin is set (whether via `--certificate`, `LDS_CERTIFICATE`, or a saved login), only that pinned leaf certificate is accepted (matching `README.md`). Update the comment on `trusted()` accordingly and add a unit test verifying a wrong `LDS_CERTIFICATE` against a system-trusted server is refused with zero requests sent.
+- L-01: `configFile()` (`client.go:60-66`) currently falls back to `dir = "."` if `os.UserConfigDir()` fails, which could silently drop plaintext `login.json` into `./lds/login.json` or follow a `./lds` symlink. Change `configFile()` to return `(string, error)` (or check when `a.config == ""` before reading/writing saved phones, so commands using `LDS_URL` or `help`/`version` still work even if `UserConfigDir` fails!).
+- L-04:
+  1. `plain` writer (`main.go:109-119`): currently filters C0/DEL/C1 bytes but leaves Unicode BiDi override/isolate runes (`U+202A`–`U+202E`, `U+2066`–`U+2069`, plus `U+200E`/`U+200F`/`U+061C` if helpful — definitely `U+202A`–`U+202E` and `U+2066`–`U+2069`) intact, and wraps `a.out` even when `--json` (`a.raw`) writes raw JSON bytes (mutating valid UTF-8 sequences containing `0x80`–`0x9f` continuation bytes! Wait: inspect `plain.Write` carefully — UTF-8 multibyte chars have continuation bytes `0x80..0xBF`, so check how `plain` handles UTF-8 vs C1!). Ensure `plain` decodes UTF-8 properly (never corrupting valid multi-byte UTF-8!), strips C0 (except `\n`/`\t`), DEL, C1 (`U+0080`–`U+009F`), and BiDi overrides/isolates (`U+202A`–`U+202E`, `U+2066`–`U+2069`), AND let `a.raw()` write unmutated JSON bytes (or bypass `plain` for `--json` raw output). Also sanitize `\r`/`\n`/`\t` to spaces in untrusted phone-returned strings before writing them into `tabwriter` rows or `confirm()` prompts (via a small `cell(s string) string` helper).
+  2. `behindAccess(response *http.Response)` (`client.go:270-279`): only inspect `Location` when `response.StatusCode >= 300 && response.StatusCode < 400`, parse `Location` with `url.Parse`, and verify `host := strings.ToLower(u.Hostname())` equals `"cloudflareaccess.com"` or ends with `".cloudflareaccess.com"` (not a raw `strings.Contains`).
+  3. `newClient(l login)` (`client.go:164-188`): reject `address.User != nil` with a clear error (e.g. `"the address can't have a user name or password"`) instead of silently stripping `user@`.
+- Follow `CONTRIBUTING.md`: Go stdlib + `golang.org/x/term` only; keep plain-English error messages; run `gofmt`.
 
 ## Scope
-- In: `client.go`, `phones.go`, `phones_test.go`, `main_test.go`
-- Out: `main.go`, `keys.go`, `webhooks.go`, `stats.go`, `README.md`
+- In: `client.go`, `main.go`, `phones.go`, `keys.go`, `webhooks.go`, `stats.go`, `main_test.go`, `phones_test.go`
+- Out: `.github/`, `README.md`, `scripts/`
 
 ## Sub-tasks
-1. [done] Update `newClient` in `client.go` so (a) scheme inference splits host:port before any `/` and always infers `https://` when `l.Certificate != ""`, and (b) explicit `http://` with `l.Certificate != ""` returns an error immediately without constructing an HTTP client — done when: `newClient(login{Address: "http://127.0.0.1:9001", Certificate: fp})` returns an error and `newClient(login{Address: "192.168.1.50:9444/admin"})` produces `https://192.168.1.50:9444`.
-2. [done] Update `strange()` / peer-cert probing in `client.go` and `app.trust` / `app.login` in `client.go` and `phones.go` so `lds login --certificate <fp>` fails closed on `http://`, infers `https://` on scheme-less addresses, validates `<fp>`, and verifies `<fp>` against the server's presented leaf certificate even if the cert is trusted by system CAs (and saves the pin on match) — done when: a mismatched `--certificate` fails even when `verify` succeeds, and a matching `--certificate` returns and saves the normalized fingerprint.
-3. [done] Add Go unit tests in `phones_test.go` (and/or `main_test.go`) verifying: (a) `LDS_CERTIFICATE` with `http://` fails and makes zero HTTP requests to a local `httptest.NewServer`; (b) `lds login --certificate <fp> http://...` fails and makes zero HTTP requests; (c) scheme-less `192.168.1.50:9444/admin` resolves to `https://192.168.1.50:9444`; (d) `lds login --certificate <wrong-fp>` against a TLS server fails even when the cert is system-trusted (test the helper/probe logic directly if OS trust roots cannot be injected in unit tests, plus end-to-end against `httptest.NewTLSServer` for both wrong and right `--certificate`) — done when: `go test ./...` passes with all new tests green.
-4. [done] Tighten `trusted()` in `client.go` to accept only the pinned certificate (drop `|| verify(state, host) == nil`), update its comment, and add a unit test in `phones_test.go` confirming a wrong `LDS_CERTIFICATE` (and saved pin mismatch) against a system-trusted server is refused with zero admin-key requests sent — done when: `gofmt -l .`, `go vet ./...`, and `go test -v ./...` pass.
+1. [done] Update `configFile()` in `client.go` (and its callers in `main.go`/`phones.go`) to return an error instead of falling back to `"."` when `os.UserConfigDir()` fails (while still letting `LDS_URL`, `help`, and `version` work without a config dir) — done when: unit test verifies `configFile()` fails closed rather than returning `./lds/login.json`.
+2. [done] Harden `newClient` and `behindAccess` in `client.go`: reject `address.User != nil`, and in `behindAccess` require 3xx status + parsed `Location` hostname matching `cloudflareaccess.com` or `*.cloudflareaccess.com` — done when: unit tests verify `http://192.168.1.50:9001@evil.example` is rejected and a non-3xx or spoofed-path `Location: https://evil.example/cloudflareaccess.com` does not trigger Access detection.
+3. [done] Harden `plain` and table/prompt cell sanitization in `main.go` (and `keys.go`/`webhooks.go`/`stats.go`/`phones.go` where untrusted server fields enter `tabwriter` or `confirm`): strip BiDi overrides/isolates (`U+202A`–`U+202E`, `U+2066`–`U+2069`) and C1 (`U+0080`–`U+009F`) on UTF-8 runes without corrupting valid UTF-8 or `--json` output, and sanitize `\r`/`\n`/`\t` in table/prompt cells — done when: `gofmt`, `go vet`, and `go test -count=1 -race -v ./...` pass with tests covering BiDi, UTF-8 preservation, `--json`, and table cells.
 
 ## Verify
 ```sh
-test -z "$(gofmt -l .)" && go vet ./... && go test -v ./...
+test -z "$(gofmt -l .)" && go vet ./... && go test -count=1 -race -v ./...
 ```
 
 ## Escalate when
-- Existing tests in `main_test.go` or `phones_test.go` intentionally pass `http://` together with a certificate pin → stop, set `Status: needs-human — reason: existing test conflicts with pin-requires-https`
-- `go test ./...` fails on an unrelated test → stop, set `Status: needs-human — reason: <exact failure>`
+- Existing `TestPlain` or JSON tests contradict preserving raw UTF-8/JSON bytes → stop, set `Status: needs-human — reason: existing TestPlain expectation conflict`
 
 ## Log
 - (append-only, one line per event)
-- sub-task 1: newClient splits host:port before "/", infers https:// with a pin, and refuses http:// with a pin
-- sub-task 2: strange() became probe() (leaf fingerprint + whether the computer trusts it); trust() compares --certificate with the leaf in every case and returns it on a match; login() puts --certificate into the login before the first newClient
-- sub-task 3: added TestAddressesWithCertificate, TestCertificateNeedsHTTPS, TestCertificateThatEverybodyTrusts, TestCertificateOfItsOwn in phones_test.go; a test-only authority is injected with x509.SetFallbackRoots, so the system-trusted case runs end to end
-- escalated: trusted() still lets a system-trusted certificate replace the pin after login; not changed, because no sub-task covers it and its comment documents it as intended
-- planner: approved dropping system-CA fallback from trusted() (added sub-task 4) and re-delegated phase-0001
-- sub-task 4: trusted() accepts only the pinned leaf (host parameter gone, comment updated); added TestOnlyTheComparedCertificate for LDS_CERTIFICATE and a saved pin
+- sub-task 1: configFile() returns (string, error); new app.saved() looks the file up only when a command needs saved phones, so LDS_URL, help and version work without a config folder
+- sub-task 2: newClient rejects address.User; behindAccess needs a 3xx and a Location host of cloudflareaccess.com or below it
+- sub-task 3: plain also drops BiDi overrides/isolates; cell() cleans phone texts in all tables and every confirm(); --json bypasses plain. First test run failed only on two wrong expectations in the new TestCells (padding, line count), corrected
 
 ## Evidence
 - (append-only: command → observed result)
-- sub-task 1: temporary test, `go test -run TestZZ -v .` → http://127.0.0.1:9001 with pin: "a certificate fingerprint needs https://, not http://"; 192.168.1.50:9444/admin → https://192.168.1.50:9444; 192.168.1.50:9001 with pin → https://192.168.1.50:9001; `go test ./...` → ok
-- sub-task 2: `go vet ./... && go test ./...` → ok; TestCertificateThatEverybodyTrusts: probe() says trusted, wrong --certificate → "another certificate", right one is saved normalized
-- sub-task 3: `go test -count=2 -race ./...` → ok; the new tests on c2cfeb8 (with a probe() shim around strange()) → all four FAIL
-- Verify: `test -z "$(gofmt -l .)" && go vet ./... && go test -count=1 -v ./...` → exit 0, 29 tests PASS
-- blocker: temporary test, `lds status` with a wrong LDS_CERTIFICATE against a system-trusted server → err=<nil>, key sent 1 time; with `|| verify(state, host) == nil` temporarily removed → refused, key sent 0 times, all existing tests still ok (reverted)
-- sub-task 4: TestOnlyTheComparedCertificate before the fix → FAIL (want an error, got <nil>); after it → PASS, 0 requests of any kind with a wrong LDS_CERTIFICATE or a wrong saved pin; `go test -count=3 -race -shuffle=on ./...` → ok
-- Verify: `test -z "$(gofmt -l .)" && go vet ./... && go test -count=1 -v ./...` → exit 0, 30 tests PASS; `go build -o /tmp/lds-verify .` → ok
+- sub-task 1: `go test -count=1 -race -v -run TestNoConfigFolder .` → PASS; `go vet ./... && go test -count=1 -race ./...` → ok
+- sub-task 2: `go test -count=1 -race -v -run 'TestAddressWithUser|TestBehindAccess|TestCloudflare' .` → all PASS; `go vet ./... && go test -count=1 -race ./...` → ok
+- sub-task 3: `go test -count=1 -race -v ./...` → 38 top-level tests PASS; in a temp copy, disabling cell() fails TestDirection and TestCells, and disabling the --json bypass fails TestJSONStaysTheSame
+- Verify: `test -z "$(gofmt -l .)" && go vet ./... && go test -count=1 -race -v ./...` → exit 0, 38 top-level tests PASS, 0 FAIL

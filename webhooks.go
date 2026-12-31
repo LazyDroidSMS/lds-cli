@@ -43,7 +43,7 @@ func (a *app) printWebhooks(hooks ...webhook) error {
 			state += ", accepts any certificate"
 		}
 		events := strings.ReplaceAll(strings.Join(hook.Events, ", "), "sms:", "")
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", hook.short(), hook.URL, events, or(hook.CreatedBy, hook.CreatedVia), state)
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", cell(hook.short()), cell(hook.URL), cell(events), cell(or(hook.CreatedBy, hook.CreatedVia)), state)
 	}
 	return table.Flush()
 }
