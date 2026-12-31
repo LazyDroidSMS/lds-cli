@@ -38,7 +38,9 @@ const usage = `lds manages a phone that runs LazyDroidSMS.
   lds add-key <name> [permission...]
                                    Create one, and show it once. The permissions are send, read,
                                    events, webhooks and send:shortcode. Otherwise it gets send and read
-  lds set-key <key> name=value...  Change enabled or permissions, such as permissions=send,read
+  lds set-key <key> name=value...  Change enabled or permissions, such as permissions=send,read, or
+                                   how much it may send: countries=PH,US or all, max-parts (SMS for
+                                   one text), per-minute and per-day (texts), such as per-day=200 or off
   lds renew-key <key>              Give it a new value. The old one stops working at once
   lds remove-key <key>             Revoke it, and delete the webhooks it has added
 
@@ -633,6 +635,12 @@ func fieldsOf(words []string, names [][2]string) (map[string]any, error) {
 		switch {
 		case field == "scopes":
 			fields[field] = strings.Split(value, ",")
+		case field == "countries" && value == "all":
+			fields[field] = nil
+		case field == "countries":
+			fields[field] = strings.Split(value, ",")
+		case (field == "maxParts" || field == "ratePerMinute" || field == "ratePerDay") && value == "off":
+			fields[field] = 0
 		case field == "tunnelHostname":
 			fields[field] = value
 		case err == nil:

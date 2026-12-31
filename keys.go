@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -14,6 +15,29 @@ type apiKey struct {
 	Enabled, NeedsReview bool
 	LastUsedAt           *int64
 	Key                  string
+	// How much it may send. No countries are all of them, and 0 is no limit.
+	Countries                           []string
+	MaxParts, RatePerMinute, RatePerDay int
+}
+
+// limits says how much a key may send, in the words of set-key.
+func (k apiKey) limits() string {
+	var all []string
+	if len(k.Countries) > 0 {
+		all = append(all, "countries="+strings.Join(k.Countries, ","))
+	}
+	for _, limit := range []struct {
+		name  string
+		value int
+	}{{"max-parts", k.MaxParts}, {"per-minute", k.RatePerMinute}, {"per-day", k.RatePerDay}} {
+		if limit.value > 0 {
+			all = append(all, fmt.Sprintf("%s=%d", limit.name, limit.value))
+		}
+	}
+	if len(all) == 0 || !slices.Contains(k.Scopes, "send") {
+		return "-"
+	}
+	return strings.Join(all, " ")
 }
 
 func (k apiKey) state() string {
@@ -41,13 +65,13 @@ func (a *app) keys([]string) error {
 
 func (a *app) print(keys ...apiKey) error {
 	table := a.table()
-	fmt.Fprintln(table, "KEY\tSTARTS WITH\tPERMISSIONS\tLAST USED\tSTATE")
+	fmt.Fprintln(table, "KEY\tSTARTS WITH\tPERMISSIONS\tLAST USED\tSTATE\tSENDING LIMITS")
 	for _, key := range keys {
 		used := "never"
 		if key.LastUsedAt != nil {
 			used = when(*key.LastUsedAt)
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", cell(key.Name), cell(key.Prefix), cell(strings.Join(key.Scopes, ", ")), used, key.state())
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\n", cell(key.Name), cell(key.Prefix), cell(strings.Join(key.Scopes, ", ")), used, key.state(), cell(key.limits()))
 	}
 	return table.Flush()
 }
@@ -97,8 +121,14 @@ func (a *app) once(secret string) {
 }
 
 func (a *app) setKey(words []string) error {
-	fields, err := fieldsOf(words[1:], [][2]string{{"enabled", "enabled"}, {"permissions", "scopes"}})
+	fields, err := fieldsOf(words[1:], [][2]string{
+		{"enabled", "enabled"}, {"permissions", "scopes"},
+		{"countries", "countries"}, {"max-parts", "maxParts"}, {"per-minute", "ratePerMinute"}, {"per-day", "ratePerDay"},
+	})
 	if err != nil {
+		return err
+	}
+	if err := a.mayLimit(fields); err != nil {
 		return err
 	}
 	key, err := a.findKey(words[0])
@@ -110,6 +140,29 @@ func (a *app) setKey(words []string) error {
 		return err
 	}
 	return a.print(key)
+}
+
+// mayLimit says so if the app on the phone is too old for sending limits.
+func (a *app) mayLimit(fields map[string]any) error {
+	wanted := false
+	for _, name := range []string{"countries", "maxParts", "ratePerMinute", "ratePerDay"} {
+		_, there := fields[name]
+		wanted = wanted || there
+	}
+	if !wanted {
+		return nil
+	}
+	var status struct {
+		Version  string
+		Features []string
+	}
+	if _, err := a.client.call("GET", "status", nil, &status); err != nil {
+		return err
+	}
+	if !slices.Contains(status.Features, "send-limits") {
+		return fmt.Errorf("LazyDroidSMS %s on %s has no sending limits yet. Update it: lds update", status.Version, a.client.name())
+	}
+	return nil
 }
 
 func (a *app) renewKey(words []string) error {
