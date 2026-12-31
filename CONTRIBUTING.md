@@ -11,6 +11,9 @@ You need only [Go](https://go.dev):
 gofmt -l . && go vet ./... && go test ./... && go build -o lds .
 ```
 
+CI also runs `staticcheck` and `govulncheck` on Linux, using the Go version in `go.mod` (its `toolchain` line). When a new Go
+standard library vulnerability is published and `govulncheck` fails, bump `toolchain` in `go.mod`.
+
 | File | What is in it |
 | --- | --- |
 | `main.go` | The commands, and most of what they do |
