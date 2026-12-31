@@ -598,3 +598,175 @@ func TestPlain(t *testing.T) {
 		t.Errorf("%d, %v: %q", n, err, out.String())
 	}
 }
+
+// Without a folder for it, the file with the keys must not end up in the current one.
+func TestNoConfigFolder(t *testing.T) {
+	p := newPhone(t)
+	for _, name := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		t.Setenv(name, "")
+	}
+	t.Chdir(t.TempDir())
+	if file, err := configFile(); err == nil || file != "" {
+		t.Fatalf("want an error, got %q", file)
+	}
+	lds := func(env map[string]string, args ...string) (string, error) {
+		var out bytes.Buffer
+		a := &app{in: strings.NewReader(""), out: &out, err: io.Discard, env: func(name string) string { return env[name] }}
+		a.secret = func(string) (string, error) { return "good", nil }
+		err := a.run(args)
+		return out.String(), err
+	}
+	for _, args := range [][]string{{"login", p.URL}, {"status"}, {"phones"}, {"use", "attic"}, {"rename", "attic", "cellar"}, {"logout"}} {
+		_, err := lds(nil, args...)
+		wantError(t, err, "there is no folder for the saved phones")
+	}
+	if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
+		t.Errorf("left %v in the current folder: %v", files, err)
+	}
+	if p.keys != 0 {
+		t.Errorf("the key went out %d times", p.keys)
+	}
+
+	// These need no saved phones.
+	for want, args := range map[string][]string{"lds manages": {"help"}, version: {"version"}, "Pixel": {"status"}} {
+		out, err := lds(map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good"}, args...)
+		if err != nil {
+			t.Errorf("%v: %v", args, err)
+		}
+		contains(t, out, want)
+	}
+}
+
+func TestAddressWithUser(t *testing.T) {
+	for _, address := range []string{"http://192.168.1.50:9001@evil.example", "192.168.1.50:9001@evil.example", "https://me:hush@phone.lan",
+		"me@phone.lan:9001", "http://@phone.lan", "ftp://me:hush@phone.lan"} {
+		_, err := newClient(login{Address: address})
+		wantError(t, err, "the address can't have a user name or password")
+		if strings.Contains(err.Error(), "hush") {
+			t.Errorf("the password is in %q", err)
+		}
+	}
+	if _, err := newClient(login{Address: "http://phone.lan:9001/@home"}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestBehindAccess(t *testing.T) {
+	for _, one := range []struct {
+		code     int
+		location string
+		want     bool
+	}{
+		{302, "https://team.cloudflareaccess.com/cdn-cgi/access/login", true},
+		{307, "https://TEAM.CloudflareAccess.com:443/login", true},
+		{303, "https://cloudflareaccess.com", true},
+		{200, "https://team.cloudflareaccess.com/login", false},
+		{404, "https://team.cloudflareaccess.com/login", false},
+		{302, "https://evil.example/cloudflareaccess.com", false},
+		{302, "https://evil.example/?to=https://team.cloudflareaccess.com", false},
+		{302, "https://team.cloudflareaccess.com@evil.example", false},
+		{302, "https://cloudflareaccess.com.evil.example", false},
+		{302, "https://evilcloudflareaccess.com", false},
+		{302, "/cloudflareaccess.com", false},
+		{302, "https://%zz.cloudflareaccess.com", false},
+		{302, "", false},
+	} {
+		response := &http.Response{StatusCode: one.code, Header: http.Header{"Location": {one.location}}}
+		if got := behindAccess(response); got != one.want {
+			t.Errorf("%d to %q: want %v, got %v", one.code, one.location, one.want, got)
+		}
+	}
+}
+
+func TestPlainKeepsLetters(t *testing.T) {
+	// The bytes of these have 0x80 to 0x9f in them, which are control characters only on their own.
+	const letters = "À “quoted” – Привет 你好 שלום مرحبا 😀 e\u0301"
+	var out bytes.Buffer
+	plain{&out}.Write([]byte(letters))
+	if out.String() != letters {
+		t.Errorf("changed it to %q", out.String())
+	}
+	if got := cell(letters); got != letters {
+		t.Errorf("changed it to %q", got)
+	}
+}
+
+func TestDirection(t *testing.T) {
+	for _, r := range "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u0080\u009b\u009f\x7f\x1b" {
+		var out bytes.Buffer
+		plain{&out}.Write([]byte("a" + string(r) + "b"))
+		if out.String() != "ab" || cell("a"+string(r)+"b") != "ab" {
+			t.Errorf("%U: %q, %q", r, out.String(), cell("a"+string(r)+"b"))
+		}
+	}
+	if got := cell("a\tb\r\nc\vd\fe"); got != "a b  c d e" {
+		t.Errorf("%q", got)
+	}
+}
+
+// nasty is what a name can look like in the JSON of a phone, and tame is how it's shown.
+const nasty = "x\\r\\ny\\tz\\u000bv\\fw\\u202e\u2066\u009b\\u001b[2Jü"
+const tame = "x  y z v w[2Jü"
+
+func TestJSONStaysTheSame(t *testing.T) {
+	p := newPhone(t)
+	keys := "[" + strings.Replace(keyJSON, "billing", nasty, 1) + "]"
+	p.answers["GET keys"] = []string{keys}
+	var out bytes.Buffer
+	a := &app{in: strings.NewReader(""), out: plain{&out}, err: io.Discard, env: func(name string) string {
+		return map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good"}[name]
+	}}
+	if err := a.run([]string{"keys", "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != keys+"\n" {
+		t.Errorf("want %q, got %q", keys, out.String())
+	}
+}
+
+func TestCells(t *testing.T) {
+	p := newPhone(t)
+	p.answers["GET keys"] = []string{"[" + strings.NewReplacer("billing", nasty, "sgw_d904", nasty, `"send"`, `"`+nasty+`"`).Replace(keyJSON) + "]"}
+	p.answers["GET webhooks"] = []string{"[" + strings.NewReplacer("a1b2c3d4-e5", `a\tb\nc`, "https://example.com/sms", nasty, "sms:failed", nasty, "laptop", nasty).Replace(hookJSON) + "]"}
+	p.answers["GET settings"] = []string{strings.NewReplacer(`"local"`, `"`+nasty+`"`, `8443`, `"`+nasty+`"`).Replace(settingsJSON)}
+	p.answers["GET stats?range=day"] = []string{`{"columns":[{"name":"` + nasty + `","received":1}],"byKey":[{"name":"` + nasty + `","count":2}],"failures":[{"name":"` + nasty + `","count":3}]}`}
+	p.answers["GET status"] = []string{strings.NewReplacer(`"state":"running","problem":null`, `"state":"running","problem":"`+nasty+`"`, "http://192.168.1.50:8080", nasty,
+		"Waiting for a network.", nasty, "Work", nasty, "Carrier", nasty+"2", `"lastFile":null,"problem":null`, `"lastFile":null,"problem":"`+nasty+`"`).Replace(statusJSON)}
+
+	for _, one := range []struct {
+		command string
+		lines   int
+		want    []string
+	}{
+		{"keys", 2, []string{tame + "  " + tame + "  " + tame + ", read  never"}},
+		{"webhooks", 2, []string{"a b c  " + tame + "  received, " + tame + "  " + tame + "  on"}},
+		{"settings", 19, []string{"who-can-connect        " + tame + "\n", "on, port " + tame + ". Only"}},
+		{"stats", 16, []string{tame + "  1 ", tame + "  2\n", tame + "    3\n"}},
+		{"status", 18, []string{"running: " + tame + "\n", "  " + tame + "\n", "problem: " + tame + "\n", tame + ", " + tame + "2\n", "none yet: " + tame + "\n"}},
+	} {
+		out, err := p.lds(one.command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lines := strings.Count(out, "\n"); lines != one.lines {
+			t.Errorf("%s: want %d lines, got %d:\n%s", one.command, one.lines, lines, out)
+		}
+		contains(t, out, one.want...)
+	}
+
+	for want, args := range map[string][]string{
+		"Give the key " + tame + " on ":          {"renew-key", "k1"},
+		"Revoke the key " + tame + " on ":        {"remove-key", "k1"},
+		"Delete the webhook to " + tame + " on ": {"remove-webhook", "a\tb\nc"},
+	} {
+		var asked bytes.Buffer
+		a := &app{in: strings.NewReader("n\n"), out: io.Discard, err: &asked, env: func(name string) string {
+			return map[string]string{"LDS_URL": p.URL, "LDS_KEY": "good"}[name]
+		}}
+		wantError(t, a.run(args), "nothing changed")
+		contains(t, asked.String(), want)
+		if strings.Contains(asked.String(), "\n") {
+			t.Errorf("more than one line: %q", asked.String())
+		}
+	}
+}

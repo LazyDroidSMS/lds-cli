@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -78,9 +79,10 @@ Guide: https://github.com/LazyDroidSMS/lds-cli
 
 // app is one run of the program. Everything outside of it is a field, for the tests.
 type app struct {
-	in     io.Reader
-	out    io.Writer
-	err    io.Writer
+	in  io.Reader
+	out io.Writer
+	err io.Writer
+	// The file with the saved phones. If it's empty, saved fills it in.
 	config string
 	env    func(string) string
 	// secret asks for something that must not show up on the screen.
@@ -97,7 +99,7 @@ type app struct {
 }
 
 func main() {
-	a := &app{in: os.Stdin, out: plain{os.Stdout}, err: plain{os.Stderr}, config: configFile(), env: os.Getenv, pause: time.Second}
+	a := &app{in: os.Stdin, out: plain{os.Stdout}, err: plain{os.Stderr}, env: os.Getenv, pause: time.Second}
 	a.secret = a.askSecret
 	if err := a.run(os.Args[1:]); err != nil {
 		fmt.Fprintln(a.err, "lds:", err)
@@ -110,12 +112,30 @@ type plain struct{ to io.Writer }
 
 func (p plain) Write(text []byte) (int, error) {
 	_, err := io.WriteString(p.to, strings.Map(func(r rune) rune {
-		if (r < ' ' && r != '\n' && r != '\t') || (r >= 0x7f && r < 0xa0) {
+		if r != '\n' && r != '\t' && controls(r) {
 			return -1
 		}
 		return r
 	}, string(text)))
 	return len(text), err
+}
+
+// controls is whether this is a control character, or one that shows the text around it in another order.
+func controls(r rune) bool {
+	return r < ' ' || (r >= 0x7f && r < 0xa0) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069)
+}
+
+// cell keeps a text from the phone in its place in a table or a question. Otherwise it could add columns and lines of its own.
+func cell(text string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\t' && r <= '\r': // Also \v and \f, which mean something to tabwriter.
+			return ' '
+		case controls(r):
+			return -1
+		}
+		return r
+	}, text)
 }
 
 func (a *app) run(args []string) error {
@@ -228,10 +248,14 @@ func (a *app) run(args []string) error {
 	return found.run(rest)
 }
 
-// raw shows the phone's answer for --json, and says whether it did.
+// raw shows the phone's answer for --json, and says whether it did. Programs read it, so plain must not change it.
 func (a *app) raw(answer []byte) bool {
 	if a.json {
-		fmt.Fprintln(a.out, strings.TrimSpace(string(answer)))
+		out := a.out
+		if p, ok := out.(plain); ok {
+			out = p.to
+		}
+		fmt.Fprintf(out, "%s\n", bytes.TrimSpace(answer))
 	}
 	return a.json
 }
@@ -265,17 +289,17 @@ func (a *app) status([]string) error {
 	if server == "stopped" {
 		server += ". To start it: lds start"
 	}
-	fmt.Fprintf(table, "server\t%s\n", because(server, s.Server.Problem))
+	fmt.Fprintf(table, "server\t%s\n", cell(because(server, s.Server.Problem)))
 	for _, address := range s.Server.Addresses {
-		fmt.Fprintf(table, "\t%s\n", address.URL)
+		fmt.Fprintf(table, "\t%s\n", cell(address.URL))
 	}
-	fmt.Fprintf(table, "tunnel\t%s\n", because(s.Tunnel.State, s.Tunnel.Problem))
+	fmt.Fprintf(table, "tunnel\t%s\n", cell(because(s.Tunnel.State, s.Tunnel.Problem)))
 	for _, sim := range s.Sims {
 		name := sim.DisplayName
 		if sim.CarrierName != "" && sim.CarrierName != name {
 			name += ", " + sim.CarrierName
 		}
-		fmt.Fprintf(table, "SIM %d\t%s\n", sim.Slot+1, name)
+		fmt.Fprintf(table, "SIM %d\t%s\n", sim.Slot+1, cell(name))
 	}
 	today := fmt.Sprintf("%s received, %s sent, %s failed", count(s.Today.Received), count(s.Today.Sent), count(s.Today.Failed))
 	if s.Today.OnTheWay > 0 {
@@ -292,7 +316,7 @@ func (a *app) status([]string) error {
 	if s.Backup.LastAt != nil {
 		last = when(*s.Backup.LastAt)
 	}
-	fmt.Fprintf(table, "last backup\t%s\n", because(last, s.Backup.Problem))
+	fmt.Fprintf(table, "last backup\t%s\n", cell(because(last, s.Backup.Problem)))
 	if err := table.Flush(); err != nil {
 		return err
 	}
@@ -384,7 +408,7 @@ func (a *app) settings(words []string) error {
 		case "":
 			value = "-"
 		}
-		fmt.Fprintf(table, "%s\t%v\n", name, value)
+		fmt.Fprintf(table, "%s\t%s\n", name, cell(fmt.Sprint(value)))
 	}
 	old := a.withoutSetting()
 	for _, name := range settingNames {
@@ -541,7 +565,7 @@ func (a *app) update([]string) error {
 }
 
 func (a *app) confirm(question string) error {
-	if a.yes || a.agree(question) {
+	if a.yes || a.agree(cell(question)) {
 		return nil
 	}
 	return errors.New("nothing changed. To say yes in a script, use --yes")

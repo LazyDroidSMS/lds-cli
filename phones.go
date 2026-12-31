@@ -20,6 +20,18 @@ func checkName(name string) error {
 	return nil
 }
 
+// saved reads the saved phones. Only here is their file looked up, because everything else works without one.
+func (a *app) saved() (phones, error) {
+	if a.config == "" {
+		file, err := configFile()
+		if err != nil {
+			return phones{}, err
+		}
+		a.config = file
+	}
+	return readPhones(a.config)
+}
+
 // connect finds the phone that a command is for.
 func (a *app) connect() (*client, error) {
 	if address := a.env("LDS_URL"); address != "" {
@@ -30,7 +42,7 @@ func (a *app) connect() (*client, error) {
 			AccessID: a.env("LDS_ACCESS_ID"), AccessSecret: a.env("LDS_ACCESS_SECRET"),
 			Certificate: a.env("LDS_CERTIFICATE")})
 	}
-	saved, err := readPhones(a.config)
+	saved, err := a.saved()
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +64,7 @@ func (a *app) warnURL() {
 }
 
 func (a *app) login(words []string) error {
-	saved, err := readPhones(a.config)
+	saved, err := a.saved()
 	if err != nil {
 		return err
 	}
@@ -147,7 +159,7 @@ func (a *app) login(words []string) error {
 }
 
 func (a *app) phones([]string) error {
-	saved, err := readPhones(a.config)
+	saved, err := a.saved()
 	if err != nil {
 		return err
 	}
@@ -184,7 +196,7 @@ func (a *app) phones([]string) error {
 }
 
 func (a *app) use(words []string) error {
-	saved, err := readPhones(a.config)
+	saved, err := a.saved()
 	if err != nil {
 		return err
 	}
@@ -202,7 +214,7 @@ func (a *app) use(words []string) error {
 }
 
 func (a *app) rename(words []string) error {
-	saved, err := readPhones(a.config)
+	saved, err := a.saved()
 	if err != nil {
 		return err
 	}
@@ -241,7 +253,7 @@ func (a *app) logout(words []string) error {
 		}
 		name = words[0]
 	}
-	saved, err := readPhones(a.config)
+	saved, err := a.saved()
 	if err != nil {
 		return err
 	}

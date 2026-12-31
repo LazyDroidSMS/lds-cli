@@ -52,7 +52,7 @@ func (a *app) stats([]string) error {
 	for _, column := range s.Columns {
 		if column.Received+column.Sent+column.Failed > 0 {
 			busy = true
-			fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", column.Name, count(column.Received), count(column.Sent), count(column.Failed))
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", cell(column.Name), count(column.Received), count(column.Sent), count(column.Failed))
 		}
 	}
 	if busy {
@@ -84,7 +84,7 @@ func (a *app) stats([]string) error {
 		table = a.table()
 		fmt.Fprintf(table, "\n%s\t\n", list.title)
 		for _, entry := range list.entries {
-			fmt.Fprintf(table, "%s\t%s\n", or(entry.Name, list.unnamed), count(entry.Count))
+			fmt.Fprintf(table, "%s\t%s\n", cell(or(entry.Name, list.unnamed)), count(entry.Count))
 		}
 		if err := table.Flush(); err != nil {
 			return err

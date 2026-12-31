@@ -47,7 +47,7 @@ func (a *app) print(keys ...apiKey) error {
 		if key.LastUsedAt != nil {
 			used = when(*key.LastUsedAt)
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", key.Name, key.Prefix, strings.Join(key.Scopes, ", "), used, key.state())
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", cell(key.Name), cell(key.Prefix), cell(strings.Join(key.Scopes, ", ")), used, key.state())
 	}
 	return table.Flush()
 }

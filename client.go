@@ -56,12 +56,13 @@ type phones struct {
 	Others []login `json:"others,omitempty"`
 }
 
-func configFile() string {
+// configFile never falls back to the current folder: the keys would end up wherever lds happens to run.
+func configFile() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		dir = "."
+		return "", fmt.Errorf("there is no folder for the saved phones: %w. Without one, set LDS_URL and LDS_KEY", err)
 	}
-	return filepath.Join(dir, "lds", "login.json")
+	return filepath.Join(dir, "lds", "login.json"), nil
 }
 
 func readPhones(file string) (phones, error) {
@@ -175,6 +176,10 @@ func newClient(l login) (*client, error) {
 		}
 	}
 	address, err := url.Parse(text)
+	// http://192.168.1.50:9001@evil.example is evil.example. This comes first, so that no password gets into the other error.
+	if err == nil && address.User != nil {
+		return nil, errors.New("the address can't have a user name or password")
+	}
 	if err != nil || address.Host == "" || (address.Scheme != "http" && address.Scheme != "https") {
 		return nil, fmt.Errorf("%q isn't an address like http://192.168.1.50:9001", l.Address)
 	}
@@ -270,8 +275,13 @@ If the phone is on and in the same network, macOS may be keeping lds out of it:
 
 // behindAccess is whether Cloudflare Access has answered instead of the phone.
 func behindAccess(response *http.Response) bool {
-	if strings.Contains(response.Header.Get("Location"), "cloudflareaccess.com") {
-		return true
+	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		if to, err := url.Parse(response.Header.Get("Location")); err == nil {
+			host := strings.ToLower(to.Hostname())
+			if host == "cloudflareaccess.com" || strings.HasSuffix(host, ".cloudflareaccess.com") {
+				return true
+			}
+		}
 	}
 	// Without a page to log in on, for example if only service tokens are allowed.
 	return response.Header.Get("Cf-Ray") != "" && !fromPhone(response) &&
