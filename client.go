@@ -164,9 +164,11 @@ type client struct {
 func newClient(l login) (*client, error) {
 	text := l.Address
 	if !strings.Contains(text, "://") {
-		host, port, err := net.SplitHostPort(text)
-		// The tunnel always comes with a name and HTTPS. An address in numbers has HTTPS only at these ports.
-		if err == nil && (net.ParseIP(host) != nil || host == "localhost") && !strings.HasSuffix(port, "443") && !strings.HasSuffix(port, "444") {
+		start, _, _ := strings.Cut(text, "/")
+		host, port, err := net.SplitHostPort(start)
+		// The tunnel always comes with a name and HTTPS. An address in numbers has HTTPS only at these ports,
+		// or if there is a certificate to compare.
+		if l.Certificate == "" && err == nil && (net.ParseIP(host) != nil || host == "localhost") && !strings.HasSuffix(port, "443") && !strings.HasSuffix(port, "444") {
 			text = "http://" + text
 		} else {
 			text = "https://" + text
@@ -175,6 +177,10 @@ func newClient(l login) (*client, error) {
 	address, err := url.Parse(text)
 	if err != nil || address.Host == "" || (address.Scheme != "http" && address.Scheme != "https") {
 		return nil, fmt.Errorf("%q isn't an address like http://192.168.1.50:9001", l.Address)
+	}
+	// Without HTTPS there is no certificate, so nothing would ever compare it.
+	if l.Certificate != "" && address.Scheme != "https" {
+		return nil, errors.New("a certificate fingerprint needs https://, not http://")
 	}
 	address = &url.URL{Scheme: address.Scheme, Host: address.Host}
 	c := &client{login: l, address: address}
@@ -186,7 +192,7 @@ func newClient(l login) (*client, error) {
 		}
 		// Go would refuse the phone's own certificate. So Go checks nothing here, and trusted does it instead.
 		config.InsecureSkipVerify = true
-		config.VerifyConnection = func(state tls.ConnectionState) error { return trusted(state, address.Hostname(), pinned) }
+		config.VerifyConnection = func(state tls.ConnectionState) error { return trusted(state, pinned) }
 	}
 	c.http = c.with(config)
 	return c, nil
@@ -205,15 +211,12 @@ func (c *client) with(config *tls.Config) *http.Client {
 
 var errOtherCertificate = errors.New("other certificate")
 
-// trusted allows the certificate that the user has compared, and those that every program on this computer trusts.
-func trusted(state tls.ConnectionState, host string, pinned [sha256.Size]byte) error {
-	if len(state.PeerCertificates) == 0 {
+// trusted allows only the certificate that the user has compared, even if this computer trusts another one.
+func trusted(state tls.ConnectionState, pinned [sha256.Size]byte) error {
+	if len(state.PeerCertificates) == 0 || sha256.Sum256(state.PeerCertificates[0].Raw) != pinned {
 		return errOtherCertificate
 	}
-	if sha256.Sum256(state.PeerCertificates[0].Raw) == pinned || verify(state, host) == nil {
-		return nil
-	}
-	return errOtherCertificate
+	return nil
 }
 
 // verify does what Go does if nobody interferes.
@@ -226,18 +229,16 @@ func verify(state tls.ConnectionState, host string) error {
 	return err
 }
 
-// strange is the fingerprint of the phone's certificate if this computer doesn't trust it, or else empty.
+// probe is the fingerprint of the phone's certificate, and whether this computer trusts it anyway.
 // It ends the connection before anything is sent.
-func (c *client) strange() (string, error) {
-	if c.address.Scheme != "https" {
-		return "", nil
-	}
+func (c *client) probe() (found string, known bool, err error) {
 	errSeen := errors.New("seen")
-	found, seen := "", false
+	seen := false
 	probe := c.with(&tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
 		seen = true
-		if len(state.PeerCertificates) > 0 && verify(state, c.address.Hostname()) != nil {
+		if len(state.PeerCertificates) > 0 {
 			found = showFingerprint(sha256.Sum256(state.PeerCertificates[0].Raw))
+			known = verify(state, c.address.Hostname()) == nil
 		}
 		return errSeen
 	}})
@@ -246,9 +247,9 @@ func (c *client) strange() (string, error) {
 		response.Body.Close()
 	}
 	if !seen {
-		return "", noAnswer(err)
+		return "", false, noAnswer(err)
 	}
-	return found, nil
+	return found, known, nil
 }
 
 // noAnswer says more than Go does where the reason is known.
@@ -296,31 +297,37 @@ func (c *client) needsAccess() (bool, error) {
 }
 
 // trust returns the fingerprint to save with a login, or nothing if the certificate is one that everybody trusts.
+// With --certificate it has to be that one, no matter who trusts it.
 func (a *app) trust(l login) (string, error) {
-	c, err := newClient(login{Address: l.Address})
+	c, err := newClient(login{Address: l.Address, Certificate: a.certificate})
+	if err != nil || c.address.Scheme != "https" {
+		return "", err
+	}
+	found, known, err := c.probe()
 	if err != nil {
 		return "", err
 	}
-	found, err := c.strange()
-	if err != nil || found == "" {
-		return "", err
-	}
-	for _, known := range []string{a.certificate, l.Certificate} {
-		if known == "" {
-			continue
+	if a.certificate != "" {
+		wanted, err := readFingerprint(a.certificate)
+		if err != nil {
+			return "", err
 		}
-		wanted, err := readFingerprint(known)
+		if showFingerprint(wanted) != found {
+			return "", fmt.Errorf("the phone shows another certificate, with the fingerprint\n%s", found)
+		}
+		return found, nil
+	}
+	if known {
+		return "", nil
+	}
+	if l.Certificate != "" {
+		wanted, err := readFingerprint(l.Certificate)
 		if err != nil {
 			return "", err
 		}
 		if showFingerprint(wanted) == found {
 			return found, nil
 		}
-		if known == a.certificate {
-			return "", fmt.Errorf("the phone shows another certificate, with the fingerprint\n%s", found)
-		}
-	}
-	if l.Certificate != "" {
 		fmt.Fprintln(a.err, "This isn't the certificate from last time. That's fine if somebody made a new one on the phone.")
 	}
 	fmt.Fprintf(a.err, "The phone has a certificate of its own. Compare its fingerprint with the one in the app, under\nConnect > Admin page > Certificate (up to version 1.5.0: Connect > Server > Certificate):\n\n%s\n\n", found)

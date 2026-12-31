@@ -2,12 +2,26 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // computer is one with saved phones. Each command is a new run of the program.
@@ -224,4 +238,171 @@ func TestDamagedFile(t *testing.T) {
 			t.Errorf("the key is in %q", err)
 		}
 	}
+}
+
+const wrongFingerprint = "AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB"
+
+func TestAddressesWithCertificate(t *testing.T) {
+	for _, one := range []struct{ address, certificate, want string }{
+		{"192.168.1.50:9444/admin", "", "https://192.168.1.50:9444"},
+		{"192.168.1.50:9001/admin", "", "http://192.168.1.50:9001"},
+		{"192.168.1.50:9444/admin", wrongFingerprint, "https://192.168.1.50:9444"},
+		{"192.168.1.50:9001", wrongFingerprint, "https://192.168.1.50:9001"},
+		{"localhost:9001/admin", wrongFingerprint, "https://localhost:9001"},
+		{"[fe80::1]:9001", wrongFingerprint, "https://[fe80::1]:9001"},
+		{"https://192.168.1.50:9001", wrongFingerprint, "https://192.168.1.50:9001"},
+	} {
+		c, err := newClient(login{Address: one.address, Certificate: one.certificate})
+		if err != nil || c.address.String() != one.want {
+			t.Errorf("%s: want %s, got %v, %v", one.address, one.want, c, err)
+		}
+	}
+	for _, address := range []string{"http://192.168.1.50:9001", "HTTP://phone.lan", "http://localhost:9444"} {
+		_, err := newClient(login{Address: address, Certificate: wrongFingerprint})
+		wantError(t, err, "needs https://")
+	}
+}
+
+// Without HTTPS nothing compares the certificate, so nothing may go out: neither the key nor a request without it.
+func TestCertificateNeedsHTTPS(t *testing.T) {
+	var requests atomic.Int64
+	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer s.Close()
+	c := newComputer(t)
+	c.fails("needs https://", "login", "--certificate", wrongFingerprint, s.URL)
+	c.fails("needs https://", "login", "attic", s.URL, "--certificate", wrongFingerprint, "--yes")
+	// Without http:// it means HTTPS, which this server doesn't have.
+	c.fails("the phone doesn't answer", "login", "--certificate", wrongFingerprint, strings.TrimPrefix(s.URL, "http://"))
+	if _, err := os.Stat(c.env["config"]); err == nil {
+		t.Error("saved a login")
+	}
+
+	c.env["LDS_URL"], c.env["LDS_KEY"], c.env["LDS_CERTIFICATE"] = s.URL, "good", wrongFingerprint
+	c.fails("needs https://", "status")
+	c.env["LDS_URL"] = strings.TrimPrefix(s.URL, "http://")
+	c.fails("the phone doesn't answer", "status")
+	if n := requests.Load(); n != 0 {
+		t.Errorf("%d requests went out", n)
+	}
+}
+
+// everybodyTrusts is a certificate for 127.0.0.1 that this computer trusts, as if a known authority had made it.
+// The authority is new in each run of the tests, and only they trust it.
+var everybodyTrusts = sync.OnceValues(func() (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	authority := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "authority"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	phone := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "phone"},
+		NotBefore: authority.NotBefore, NotAfter: authority.NotAfter, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	raw, err := x509.CreateCertificate(rand.Reader, authority, authority, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	if authority, err = x509.ParseCertificate(raw); err != nil {
+		return tls.Certificate{}, err
+	}
+	if raw, err = x509.CreateCertificate(rand.Reader, phone, authority, &key.PublicKey, key); err != nil {
+		return tls.Certificate{}, err
+	}
+	// Go takes these instead of the computer's own only if it's told to. It works once, and for the rest of the run.
+	before := os.Getenv("GODEBUG")
+	defer os.Setenv("GODEBUG", before)
+	os.Setenv("GODEBUG", strings.TrimPrefix(before+",x509usefallbackroots=1", ","))
+	roots := x509.NewCertPool()
+	roots.AddCert(authority)
+	x509.SetFallbackRoots(roots)
+	return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: key}, nil
+})
+
+// trustedPhone is one with that certificate. It also returns the fingerprint, and counts all requests, with or without a key.
+func trustedPhone(t *testing.T) (p *phone, fingerprint string, requests *atomic.Int64) {
+	certificate, err := everybodyTrusts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests = &atomic.Int64{}
+	p = newPhoneWith(t, func(h http.Handler) *httptest.Server {
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			h.ServeHTTP(w, r)
+		}))
+		s.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+		s.StartTLS()
+		return s
+	})
+	return p, showFingerprint(sha256.Sum256(certificate.Certificate[0])), requests
+}
+
+func TestCertificateThatEverybodyTrusts(t *testing.T) {
+	p, fingerprint, requests := trustedPhone(t)
+	phone, err := newClient(login{Address: p.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found, known, err := phone.probe(); err != nil || !known || found != fingerprint {
+		t.Fatalf("got %s, %v, %v", found, known, err)
+	}
+
+	c := newComputer(t)
+	c.fails("another certificate, with the fingerprint\n"+fingerprint, "login", "attic", p.URL, "--certificate", wrongFingerprint)
+	c.fails("isn't a SHA-256 fingerprint", "login", "attic", p.URL, "--certificate", "AB:CD")
+	if _, err := os.Stat(c.env["config"]); err == nil || requests.Load() != 0 {
+		t.Errorf("saved a login, or sent %d requests", requests.Load())
+	}
+	// Without --certificate there is no question, and nothing to save.
+	c.lds("login", "attic", p.URL)
+	if strings.Contains(c.file(), `"certificate"`) {
+		t.Errorf("saved a certificate:\n%s", c.file())
+	}
+	c.lds("login", "attic", p.URL, "--certificate", strings.ToLower(strings.ReplaceAll(fingerprint, ":", "")))
+	contains(t, c.file(), `"certificate": "`+fingerprint+`"`)
+	contains(t, c.lds("status"), "attic: Pixel")
+}
+
+// A known authority may give somebody else a certificate too. So only the compared one counts, also after the login.
+func TestOnlyTheComparedCertificate(t *testing.T) {
+	p, fingerprint, requests := trustedPhone(t)
+	c := newComputer(t)
+	c.lds("login", "attic", p.URL, "--certificate", fingerprint)
+	contains(t, c.lds("status"), "attic: Pixel")
+	if err := os.WriteFile(c.env["config"], []byte(strings.Replace(c.file(), fingerprint, wrongFingerprint, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, c.file(), wrongFingerprint)
+
+	script := newComputer(t)
+	script.env["LDS_URL"], script.env["LDS_KEY"], script.env["LDS_CERTIFICATE"] = p.URL, "good", wrongFingerprint
+	requests.Store(0)
+	script.fails("that you haven't compared, so nothing was sent", "status")
+	c.fails("that you haven't compared, so nothing was sent", "status")
+	if n := requests.Load(); n != 0 {
+		t.Errorf("%d requests went out", n)
+	}
+
+	script.env["LDS_CERTIFICATE"] = fingerprint
+	contains(t, script.lds("status"), "Pixel")
+	// Logging in again is the way out, as the message says.
+	c.lds("login", "attic")
+	contains(t, c.lds("status"), "attic: Pixel")
+}
+
+func TestCertificateOfItsOwn(t *testing.T) {
+	p := newPhoneWith(t, httptest.NewTLSServer)
+	fingerprint := showFingerprint(sha256.Sum256(p.Certificate().Raw))
+	c := newComputer(t)
+	c.fails("another certificate, with the fingerprint\n"+fingerprint, "login", "attic", p.URL, "--certificate", wrongFingerprint)
+	if _, err := os.Stat(c.env["config"]); err == nil || p.keys != 0 {
+		t.Errorf("saved a login, or sent the key %d times", p.keys)
+	}
+	// An address without https:// is enough, whatever its port.
+	c.lds("login", "attic", strings.TrimPrefix(p.URL, "https://"), "--certificate", fingerprint)
+	contains(t, c.file(), `"address": "`+p.URL+`"`, `"certificate": "`+fingerprint+`"`)
+	// The saved one doesn't count if --certificate says something else.
+	c.fails("another certificate", "login", "attic", "--certificate", wrongFingerprint)
+	contains(t, c.lds("status"), "attic: Pixel")
 }

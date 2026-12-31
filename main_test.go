@@ -224,6 +224,43 @@ func TestOwnCertificate(t *testing.T) {
 	contains(t, out, "Pixel")
 }
 
+// Any other command would leave them out without a word, and so compare nothing.
+func TestOptionsOfLogin(t *testing.T) {
+	p := newPhoneWith(t, httptest.NewTLSServer)
+	fingerprint := showFingerprint(sha256.Sum256(p.Certificate().Raw))
+	c := newComputer(t)
+	c.lds("login", "attic", p.URL, "--certificate", fingerprint)
+	saved := c.file()
+	script := newComputer(t)
+	script.env["LDS_URL"], script.env["LDS_KEY"], script.env["LDS_CERTIFICATE"] = p.URL, "good", fingerprint
+	p.keys, p.requests = 0, nil
+
+	for _, command := range [][]string{
+		{"status"}, {"stop"}, {"keys"}, {"remove-key", "billing", "--yes"}, {"add-webhook", "https://example.com"}, {"settings"},
+		{"phones"}, {"use", "attic"}, {"rename", "attic", "cellar"}, {"logout"}, {"version"},
+	} {
+		for _, option := range [][]string{{"--certificate", fingerprint}, {"--access"}} {
+			for _, one := range []computer{c, script} {
+				one.fails(`--certificate and --access only go with "login". See lds help`, append(option, command...)...)
+				one.fails(`--certificate and --access only go with "login". See lds help`, append(command, option...)...)
+			}
+		}
+	}
+	for _, command := range [][]string{{"status"}, {"phones"}, {"login", "attic"}, {"login", "cellar", p.URL}} {
+		c.fails("the fingerprint is missing. See lds help", append(command, "--certificate", "")...)
+		c.fails("the fingerprint is missing. See lds help", append([]string{"--certificate="}, command...)...)
+	}
+	if p.keys != 0 || len(p.requests) != 0 || c.file() != saved {
+		t.Fatalf("the key went out %d times, sent %q, saved:\n%s", p.keys, p.requests, c.file())
+	}
+
+	contains(t, script.lds("status"), "Pixel")
+	c.lds("login", "attic", "--certificate", fingerprint)
+	c.lds("--access", "login", "attic")
+	contains(t, c.file(), `"certificate": "`+fingerprint+`"`, `"accessId": "good"`)
+	contains(t, c.lds("status"), "attic: Pixel")
+}
+
 func TestNotThePhone(t *testing.T) {
 	answer := func(w http.ResponseWriter, r *http.Request) {}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { answer(w, r) }))

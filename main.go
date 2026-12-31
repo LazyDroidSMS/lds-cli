@@ -126,7 +126,6 @@ func (a *app) run(args []string) error {
 	flags.BoolVar(&a.access, "access", false, "")
 	flags.BoolVar(&a.insecure, "insecure", false, "")
 	flags.BoolVar(&a.askForSign, "secret", false, "")
-	flags.StringVar(&a.certificate, "certificate", "", "")
 	flags.StringVar(&a.span, "range", "day", "")
 	flags.Func("header", "", func(name string) error {
 		if name == "" || strings.ContainsAny(name, ":= ") {
@@ -139,6 +138,13 @@ func (a *app) run(args []string) error {
 		// Such as --phone "$PHONE" in a script. Without this, the command would be for the phone in use.
 		if a.phone = name; name == "" {
 			return errors.New("the name is missing")
+		}
+		return nil
+	})
+	flags.Func("certificate", "", func(fingerprint string) error {
+		// Such as --certificate "$FINGERPRINT" in a script. Without this, nothing would be compared.
+		if a.certificate = fingerprint; fingerprint == "" {
+			return errors.New("the fingerprint is missing")
 		}
 		return nil
 	})
@@ -208,6 +214,9 @@ func (a *app) run(args []string) error {
 	}
 	if name != "add-webhook" && (a.insecure || a.askForSign || len(a.headers) > 0) {
 		return fmt.Errorf("--header, --secret and --insecure don't go with %q. See lds help", name)
+	}
+	if name != "login" && (a.certificate != "" || a.access) {
+		return fmt.Errorf("--certificate and --access only go with \"login\". See lds help")
 	}
 	if _, ok := online[name]; ok {
 		c, err := a.connect()

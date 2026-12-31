@@ -67,6 +67,9 @@ func (a *app) login(words []string) error {
 		l = known
 		l.Key = ""
 	}
+	if a.certificate != "" {
+		l.Certificate = a.certificate
+	}
 	c, err := newClient(l)
 	if err != nil {
 		return err
