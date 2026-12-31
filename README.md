@@ -32,6 +32,9 @@ If macOS says that it can't check the program, run `xattr -d com.apple.quarantin
 
 To update, replace the file. Your logins stay.
 
+From version 0.1.0-beta.5 on, you can check that a file was built from this repository, with
+[GitHub's own program](https://cli.github.com): `gh attestation verify lds-macos-arm64 -R LazyDroidSMS/lds-cli`.
+
 ## Connect
 
 First, turn on **Connect → Admin page** in the app, and create an admin key there. The app's
@@ -92,6 +95,7 @@ lds --phone office status
 | `lds keys` | Shows the API keys |
 | `lds add-key billing send` | Creates an API key and shows it once. The permissions are `send`, `read`, `events`, `webhooks` and `send:shortcode`. Without any, it's `send` and `read` |
 | `lds set-key billing enabled=off` | Switches a key off, or on again. `permissions=send,read` changes what it may do |
+| `lds set-key billing countries=PH,US per-day=200` | Limits how much a key may send, so that a leaked one can't run up a big bill. There are `countries`, `max-parts` (SMS for one text), `per-minute` and `per-day`. `countries=all` and `per-day=off` take a limit away. Needs LazyDroidSMS 1.9.0 or newer |
 | `lds renew-key billing` | Gives a key a new value, for example if somebody else has seen it |
 | `lds remove-key billing` | Revokes a key, and deletes the webhooks it has added |
 | `lds webhooks` | Shows the [webhooks](https://github.com/LazyDroidSMS/lazy-droid-sms/blob/main/docs/webhooks.md): the addresses that the phone tells about each text |

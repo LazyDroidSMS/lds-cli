@@ -411,13 +411,37 @@ func TestStartAndStop(t *testing.T) {
 	wantError(t, err, "the server is failed: Port 8080 is taken.")
 }
 
+func TestSendingLimits(t *testing.T) {
+	p := newPhone(t)
+	_, err := p.lds("set-key", "billing", "per-day=5")
+	wantError(t, err, "has no sending limits yet. Update it")
+	p.sent()
+
+	p.answers["GET status"] = []string{strings.Replace(statusJSON, `"keys"]`, `"keys","send-limits"]`, 1)}
+	limited := strings.Replace(keyJSON, `"key":null`, `"key":null,"countries":["PH","US"],"maxParts":6,"ratePerMinute":0,"ratePerDay":200`, 1)
+	p.answers["PATCH keys/k1"] = []string{limited}
+	out, err := p.lds("set-key", "billing", "countries=PH,US", "max-parts=6", "per-minute=off", "per-day=200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "countries=PH,US max-parts=6 per-day=200")
+	p.lds("set-key", "billing", "countries=all")
+	p.sent(`PATCH keys/k1 {"countries":["PH","US"],"maxParts":6,"ratePerDay":200,"ratePerMinute":0}`, `PATCH keys/k1 {"countries":null}`)
+
+	// Without "send", the limits say nothing.
+	p.answers["GET keys"] = []string{"[" + strings.Replace(limited, `"send",`, "", 1) + "]"}
+	if out, err = p.lds("keys"); err != nil || strings.Contains(out, "PH") {
+		t.Errorf("%v: %q", err, out)
+	}
+}
+
 func TestKeys(t *testing.T) {
 	p := newPhone(t)
 	out, err := p.lds("keys")
 	if err != nil {
 		t.Fatal(err)
 	}
-	contains(t, out, "billing  sgw_d904     send, read   never      on")
+	contains(t, out, "billing  sgw_d904     send, read   never      on     -")
 
 	made := strings.Replace(keyJSON, `"key":null`, `"key":"sgw_new"`, 1)
 	p.answers["POST keys"], p.answers["POST keys/k1/regenerate"] = []string{made}, []string{made}
