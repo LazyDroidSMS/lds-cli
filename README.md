@@ -119,7 +119,7 @@ the admin page, certificates, and restoring a backup.
   `LDS_ACCESS_ID` and `LDS_ACCESS_SECRET` for Cloudflare Access. They come before the saved phones.
 - For a script that only looks, such as `lds status --json`, use a
   [read-only key](https://github.com/LazyDroidSMS/lazy-droid-sms/blob/main/docs/admin.md#a-key-that-can-only-read). It can't change
-  anything, and needs a version of LazyDroidSMS newer than 1.9.0.
+  anything, and needs LazyDroidSMS 1.10.0 or newer.
 - With saved phones, name the phone, for example `lds --phone attic status`. Otherwise it's the one in use.
 - Add `--json` to get the phone's answer as JSON, and `--yes` to answer the questions in advance.
 - `add-key`, `renew-key` and `add-webhook` write only the new secret to the standard output:
