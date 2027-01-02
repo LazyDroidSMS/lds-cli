@@ -51,7 +51,7 @@ If LazyDroidSMS was installed before version 1.8.0, the port is usually 8088. Th
 `lds login` asks for the key, and saves it in a file that only your user can read.
 
 > **An admin key is worth as much as the whole inbox of the phone.** Whoever has it can create an API key that reads every
-> text.
+> text. To only look, a read-only key is enough, see [In a script](#in-a-script).
 
 - **If the phone uses HTTPS with a certificate of its own**, the address is `https://192.168.1.50:9444`. `lds` then shows the
   certificate's fingerprint. Compare it with the one in the app, under **Connect → Admin page → Certificate**, or up to
@@ -117,6 +117,9 @@ the admin page, certificates, and restoring a backup.
 
 - Set `LDS_URL` and `LDS_KEY` instead of a login. If the phone needs them, also `LDS_CERTIFICATE` with the fingerprint, and
   `LDS_ACCESS_ID` and `LDS_ACCESS_SECRET` for Cloudflare Access. They come before the saved phones.
+- For a script that only looks, such as `lds status --json`, use a
+  [read-only key](https://github.com/LazyDroidSMS/lazy-droid-sms/blob/main/docs/admin.md#a-key-that-can-only-read). It can't change
+  anything, and needs a version of LazyDroidSMS newer than 1.9.0.
 - With saved phones, name the phone, for example `lds --phone attic status`. Otherwise it's the one in use.
 - Add `--json` to get the phone's answer as JSON, and `--yes` to answer the questions in advance.
 - `add-key`, `renew-key` and `add-webhook` write only the new secret to the standard output:
